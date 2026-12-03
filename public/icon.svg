@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <defs>
+    <radialGradient id="aura" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#818CF8" stop-opacity="0.65"/>
+      <stop offset="65%" stop-color="#6366F1" stop-opacity="0.2"/>
+      <stop offset="100%" stop-color="#4F46E5" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="mark" x1="11" y1="7" x2="25" y2="29" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#A855F7"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" fill="#020617"/>
+  <g transform="translate(94 94) scale(9)">
+    <circle cx="18" cy="18" r="17" fill="url(#aura)"/>
+    <circle cx="18" cy="18" r="13" fill="none" stroke="#818CF8" stroke-width="0.75" stroke-dasharray="2 2" stroke-opacity="0.6"/>
+    <path d="M12 9.5C12 8.39543 12.8954 7.5 14 7.5H22C23.1046 7.5 24 8.39543 24 9.5V27.5L18 23.2L12 27.5V9.5Z" fill="url(#mark)" stroke="#E0E7FF" stroke-width="1.2" stroke-linejoin="round"/>
+    <path d="M18 12.5L19.1 15.4L22 16.5L19.1 17.6L18 20.5L16.9 17.6L14 16.5L16.9 15.4L18 12.5Z" fill="#FDE047"/>
+    <circle cx="9.5" cy="12" r="1" fill="#A5B4FC"/>
+    <circle cx="26.5" cy="21" r="1.2" fill="#C084FC"/>
+    <circle cx="25.5" cy="10.5" r="0.8" fill="#FDE047"/>
+  </g>
+</svg>
