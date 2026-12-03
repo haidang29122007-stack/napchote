@@ -172,6 +172,15 @@ const safeUrl = (v) => {
 };
 
 const TOMBSTONE_TTL_MS = 90 * DAY_MS;
+
+// Source links may contain {chap}; it becomes the chapter to read next.
+const chapterLink = (story) => {
+  const url = safeUrl(story && story.sourceUrl);
+  if (!url) return '';
+  const cur = Math.floor(story.currentChap || 0);
+  const next = !story.latestChap || story.latestChap > story.currentChap ? cur + 1 : cur;
+  return url.replace(/\{chap\}/gi, String(Math.max(next, 1)));
+};
 const SNAPSHOT_KEY = 'napchote_snapshots';
 const MAX_SNAPSHOTS = 3;
 
@@ -637,6 +646,7 @@ function StoryCard({ story, tagMap, onOpen, onPlusOne, onStart, onRefresh, refre
   const days = daysSince(story.lastReadAt || story.addedAt);
   const isPlan = story.status === 'Plan to Read';
   const fresh = isPlan ? 0 : newChapters(story);
+  const link = chapterLink(story);
 
   const ageClass =
     isPlan || days === null
@@ -718,6 +728,19 @@ function StoryCard({ story, tagMap, onOpen, onPlusOne, onStart, onRefresh, refre
                 >
                   <RefreshCw size={12} className={refreshing ? 'animate-spin' : ''} />
                 </button>
+              )}
+              {link && (
+                <a
+                  href={link}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={(e) => e.stopPropagation()}
+                  title="Open the next chapter"
+                  aria-label={`Read ${story.title}`}
+                  className="ml-0.5 inline-flex h-6 w-6 items-center justify-center rounded-md align-middle text-slate-400 hover:bg-slate-100 hover:text-indigo-600 dark:hover:bg-slate-800 dark:hover:text-indigo-400"
+                >
+                  <ExternalLink size={12} />
+                </a>
               )}
             </div>
             {isPlan ? (
@@ -1091,7 +1114,7 @@ function StoryModal({ story, defaultStatus, tags, onClose, onSave, onDelete }) {
               id="f-src"
               className={inputFull}
               value={form.sourceUrl}
-              placeholder="Where you read it"
+              placeholder="Where you read it — use {chap} for the chapter number"
               onChange={(e) => patch({ sourceUrl: e.target.value })}
             />
             {/^https?:\/\//i.test(form.sourceUrl) && (
