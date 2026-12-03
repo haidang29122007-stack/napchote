@@ -36,7 +36,7 @@ import {
 /* ------------------------------------------------------------------ */
 
 // Vite inlines these at BUILD time — after changing them in Vercel, redeploy.
-const cleanEnv = (v) => String(v || '').trim().replace(/^['"]|['"]$/g, '');
+const cleanEnv = (v) => { const s = String(v || '').trim().replace(/^['"]|['"]$/g, ''); const md = s.match(/\]\((https?:\/\/[^)\s]+)\)/); return md ? md[1] : s; };
 const SUPABASE_URL = cleanEnv(import.meta.env.VITE_SUPABASE_URL);
 const SUPABASE_ANON_KEY = cleanEnv(import.meta.env.VITE_SUPABASE_ANON_KEY);
 
