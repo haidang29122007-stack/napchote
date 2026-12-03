@@ -1,6 +1,18 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createClient } from '@supabase/supabase-js';
 import { SEARCH_FILTERS, SOURCE_LABELS, multiSearch } from './search.js';
+import FilterPanel from './FilterPanel.jsx';
+import {
+  EMPTY_FILTERS,
+  FORMATS,
+  collectGenres,
+  countActiveFilters,
+  filterAndSort,
+  kindToFormat,
+  normalizeGenres,
+  storyAuthor,
+  tagKey,
+} from './filters.js';
 import {
   AlertTriangle,
   Bell,
@@ -37,7 +49,13 @@ import {
 /* ------------------------------------------------------------------ */
 
 // Vite inlines these at BUILD time — after changing them in Vercel, redeploy.
-const cleanEnv = (v) => { const s = String(v || '').trim().replace(/^['"]|['"]$/g, ''); const md = s.match(/\]\((https?:\/\/[^)\s]+)\)/); return md ? md[1] : s; };
+const cleanEnv = (v) => {
+  const s = String(v || '')
+    .trim()
+    .replace(/^['"]|['"]$/g, '');
+  const md = s.match(/\]\((https?:\/\/[^)\s]+)\)/);
+  return md ? md[1] : s;
+};
 const SUPABASE_URL = cleanEnv(import.meta.env.VITE_SUPABASE_URL);
 const SUPABASE_ANON_KEY = cleanEnv(import.meta.env.VITE_SUPABASE_ANON_KEY);
 
@@ -123,9 +141,7 @@ const LEGACY_DEMO_STORIES = [
 ];
 
 const isLegacyDemo = (s) =>
-  LEGACY_DEMO_STORIES.some(
-    ([title, note]) => s && s.title === title && String(s.recapNote || '').startsWith(note),
-  );
+  LEGACY_DEMO_STORIES.some(([title, note]) => s && s.title === title && String(s.recapNote || '').startsWith(note));
 
 /* ------------------------------------------------------------------ */
 /* Helpers                                                             */
@@ -189,7 +205,10 @@ const normalizeStory = (s = {}) => {
   const addedAt = s.addedAt || s.lastReadAt || nowIso();
   return {
     id: s.id ? String(s.id) : uid(),
-    title: String(s.title || 'Untitled').trim().slice(0, 300) || 'Untitled',
+    title:
+      String(s.title || 'Untitled')
+        .trim()
+        .slice(0, 300) || 'Untitled',
     coverUrl: safeUrl(s.coverUrl),
     category: CATEGORIES.includes(s.category) ? s.category : 'Other',
     status: STATUSES.includes(s.status) ? s.status : 'Plan to Read',
@@ -201,6 +220,13 @@ const normalizeStory = (s = {}) => {
     sourceUrl: safeUrl(s.sourceUrl),
     tags: Array.isArray(s.tags) ? [...new Set(s.tags.map(String))] : [],
     recapNote: String(s.recapNote || ''),
+    author: String(s.author ?? '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 200),
+    genres: normalizeGenres(s.genres),
+    format: FORMATS.includes(s.format) ? s.format : '',
+    rating: Math.min(10, Math.max(0, Math.round((Number(s.rating) || 0) * 10) / 10)),
     deletedAt: s.deletedAt || null,
   };
 };
@@ -218,8 +244,7 @@ const isLive = (x) => !x.deletedAt;
 const normalizeStories = (list) =>
   Array.isArray(list) ? list.filter((s) => s && typeof s === 'object').map(normalizeStory) : [];
 
-const normalizeTags = (list) =>
-  Array.isArray(list) ? list.filter((t) => t && t.id && t.name).map(normalizeTag) : [];
+const normalizeTags = (list) => (Array.isArray(list) ? list.filter((t) => t && t.id && t.name).map(normalizeTag) : []);
 
 // Merge two lists by id, keeping the item with the higher score (default: newest updatedAt).
 const mergeById = (a, b, score = (x) => toTime(x.updatedAt)) => {
@@ -309,13 +334,29 @@ function parseBackup(text) {
     const at = `Story #${i + 1}`;
     if (!s || typeof s !== 'object' || Array.isArray(s)) throw new Error(`${at} is not an object.`);
     if (typeof s.title !== 'string' || !s.title.trim()) throw new Error(`${at} has no title.`);
-    ['id', 'coverUrl', 'sourceUrl', 'recapNote', 'category', 'status', 'addedAt', 'lastReadAt', 'updatedAt'].forEach((k) => {
+    [
+      'id',
+      'coverUrl',
+      'sourceUrl',
+      'recapNote',
+      'category',
+      'status',
+      'addedAt',
+      'lastReadAt',
+      'updatedAt',
+      'author',
+      'format',
+    ].forEach((k) => {
       if (!isText(s[k])) throw new Error(`${at}: "${k}" has the wrong type.`);
     });
-    ['currentChap', 'latestChap'].forEach((k) => {
-      if (s[k] != null && s[k] !== '' && !Number.isFinite(Number(s[k]))) throw new Error(`${at}: "${k}" is not a number.`);
+    ['currentChap', 'latestChap', 'rating'].forEach((k) => {
+      if (s[k] != null && s[k] !== '' && !Number.isFinite(Number(s[k])))
+        throw new Error(`${at}: "${k}" is not a number.`);
     });
-    if (s.tags != null && (!Array.isArray(s.tags) || !s.tags.every(isText))) throw new Error(`${at}: "tags" must be a list.`);
+    if (s.tags != null && (!Array.isArray(s.tags) || !s.tags.every(isText)))
+      throw new Error(`${at}: "tags" must be a list.`);
+    if (s.genres != null && (!Array.isArray(s.genres) || !s.genres.every(isText)))
+      throw new Error(`${at}: "genres" must be a list.`);
   });
 
   const rawTags = !Array.isArray(parsed) && parsed.tags != null ? parsed.tags : [];
@@ -357,28 +398,7 @@ function loadInitialState() {
   return { stories: [], tags: DEFAULT_TAGS, dark: prefersDark, owner: null };
 }
 
-function filterAndSort(stories, { searchQuery, selectedCategory, selectedStatus, selectedTags, sortBy }) {
-  const q = searchQuery.trim().toLowerCase();
-  const list = stories.filter((s) => {
-    if (q) {
-      const inTitle = s.title.toLowerCase().includes(q);
-      const inNote = s.recapNote.toLowerCase().includes(q);
-      if (!inTitle && !inNote) return false;
-    }
-    if (selectedCategory !== 'All' && s.category !== selectedCategory) return false;
-    if (selectedStatus !== 'All' && s.status !== selectedStatus) return false;
-    if (selectedTags.length > 0 && !selectedTags.every((t) => s.tags.includes(t))) return false;
-    return true;
-  });
-
-  const sorters = {
-    neglected: (a, b) => activityTime(a) - activityTime(b),
-    recent: (a, b) => activityTime(b) - activityTime(a),
-    newchaps: (a, b) => newChapters(b) - newChapters(a) || activityTime(a) - activityTime(b),
-    title: (a, b) => a.title.localeCompare(b.title),
-  };
-  return list.sort(sorters[sortBy] || sorters.recent);
-}
+// Library filtering & sorting: see ./filters.js
 
 /* ------------------------------------------------------------------ */
 /* Metadata search: see ./search.js (AniList, MangaUpdates, Kitsu…)    */
@@ -435,7 +455,14 @@ const pill = (active) =>
 function Logo() {
   return (
     <div className="flex items-center gap-2.5 select-none">
-      <svg width="36" height="36" viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg" className="shrink-0">
+      <svg
+        width="36"
+        height="36"
+        viewBox="0 0 36 36"
+        fill="none"
+        xmlns="http://www.w3.org/2000/svg"
+        className="shrink-0"
+      >
         <defs>
           <radialGradient id="napchote-aura" cx="50%" cy="50%" r="50%">
             <stop offset="0%" stopColor="#818CF8" stopOpacity="0.65" />
@@ -580,11 +607,13 @@ function Modal({ title, onClose, children, footer, wide = false }) {
 /* Story card                                                          */
 /* ------------------------------------------------------------------ */
 
-function StoryCard({ story, tagMap, onOpen, onPlusOne, onStart, onRefresh, refreshing }) {
+function StoryCard({ story, tagMap, onOpen, onPlusOne, onStart, onRefresh, refreshing, onAuthor }) {
   const days = daysSince(story.lastReadAt || story.addedAt);
   const isPlan = story.status === 'Plan to Read';
   const fresh = isPlan ? 0 : newChapters(story);
   const link = chapterLink(story);
+  const author = storyAuthor(story);
+  const rating = Number(story?.rating) || 0;
 
   const ageClass =
     isPlan || days === null
@@ -627,11 +656,26 @@ function StoryCard({ story, tagMap, onOpen, onPlusOne, onStart, onRefresh, refre
           <h3 className="font-semibold leading-snug truncate" title={story.title}>
             {story.title}
           </h3>
+          {author && (
+            <button
+              type="button"
+              onClick={stop(() => onAuthor(author))}
+              title={`Show stories by ${author}`}
+              className="self-start max-w-full truncate text-left text-xs text-slate-500 hover:text-indigo-600 hover:underline dark:text-slate-400 dark:hover:text-indigo-400"
+            >
+              {author}
+            </button>
+          )}
 
           <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-            <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">{story.category}</span>
+            <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+              {story.format || story.category}
+            </span>
             <span className="text-slate-300 dark:text-slate-600">·</span>
             <StatusBadge status={story.status} />
+            {rating > 0 && (
+              <span className="text-[11px] font-semibold text-amber-600 dark:text-amber-400">★ {fmtChap(rating)}</span>
+            )}
             {fresh > 0 && (
               <span className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] font-semibold bg-rose-500 text-white">
                 <Bell size={10} /> {fmtChap(fresh)} new
@@ -724,7 +768,15 @@ function StoryModal({ story, defaultStatus, tags, onClose, onSave, onDelete }) {
   const isNew = !story;
   const [form, setForm] = useState(() =>
     story
-      ? { ...story, currentChap: String(story.currentChap), latestChap: story.latestChap ? String(story.latestChap) : '' }
+      ? {
+          ...story,
+          currentChap: String(story.currentChap),
+          latestChap: story.latestChap ? String(story.latestChap) : '',
+          author: storyAuthor(story),
+          genresText: (Array.isArray(story.genres) ? story.genres : []).join(', '),
+          format: story.format || '',
+          rating: story.rating ? String(story.rating) : '',
+        }
       : {
           title: '',
           coverUrl: '',
@@ -735,12 +787,17 @@ function StoryModal({ story, defaultStatus, tags, onClose, onSave, onDelete }) {
           sourceUrl: '',
           tags: [],
           recapNote: '',
+          author: '',
+          genresText: '',
+          format: '',
+          rating: '',
         },
   );
   const [titleError, setTitleError] = useState('');
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [query, setQuery] = useState('');
   const [searchFilter, setSearchFilter] = useState('all');
+  const [searchMode, setSearchMode] = useState('title'); // 'title' | 'author'
   const [searchNonce, setSearchNonce] = useState(0);
   const [results, setResults] = useState([]);
   const [lookup, setLookup] = useState({ loading: false, message: '', failed: [] });
@@ -772,21 +829,27 @@ function StoryModal({ story, defaultStatus, tags, onClose, onSave, onDelete }) {
     searchNow.current = false;
     const timer = setTimeout(() => {
       setLookup((l) => ({ ...l, loading: true, message: '' }));
-      multiSearch(q, searchFilter, ctrl.signal, ({ items, done, failed }) => {
-        if (!mounted.current || ctrl.signal.aborted) return;
-        setResults(items);
-        setLookup({
-          loading: !done,
-          failed,
-          message: done && !items.length ? 'No matches found — add it as a custom entry below.' : '',
-        });
-      });
+      multiSearch(
+        q,
+        searchFilter,
+        ctrl.signal,
+        ({ items, done, failed }) => {
+          if (!mounted.current || ctrl.signal.aborted) return;
+          setResults(items);
+          setLookup({
+            loading: !done,
+            failed,
+            message: done && !items.length ? 'No matches found — add it as a custom entry below.' : '',
+          });
+        },
+        searchMode,
+      );
     }, delay);
     return () => {
       clearTimeout(timer);
       ctrl.abort();
     };
-  }, [query, searchFilter, quickOpen, searchNonce]);
+  }, [query, searchFilter, searchMode, quickOpen, searchNonce]);
 
   const applyResult = async (r) => {
     const from = (r.sources || [r.source]).map((s) => SOURCE_LABELS[s] || s).join(' + ');
@@ -797,6 +860,12 @@ function StoryModal({ story, defaultStatus, tags, onClose, onSave, onDelete }) {
       title: r.title,
       coverUrl: r.coverUrl || f.coverUrl,
       category: r.category,
+      format: kindToFormat(r.kind) || f.format,
+      author: r.author || f.author,
+      genresText: normalizeGenres([
+        ...String(f.genresText || '').split(','),
+        ...(Array.isArray(r.genres) ? r.genres : []),
+      ]).join(', '),
       sourceUrl: f.sourceUrl || r.siteUrl,
       latestChap: r.chapters ? String(r.chapters) : f.latestChap,
       tags: [...new Set([...f.tags, ...matchedTags])],
@@ -814,7 +883,11 @@ function StoryModal({ story, defaultStatus, tags, onClose, onSave, onDelete }) {
     }
 
     // Ongoing comic with no chapter count anywhere: ask MangaDex for the latest chapter.
-    setLookup({ loading: true, failed: [], message: `Filled from ${from}: ${r.title}. Looking up the latest chapter…` });
+    setLookup({
+      loading: true,
+      failed: [],
+      message: `Filled from ${from}: ${r.title}. Looking up the latest chapter…`,
+    });
     let latest = null;
     for (const name of [r.title, r.altTitle].filter(Boolean)) {
       try {
@@ -827,7 +900,11 @@ function StoryModal({ story, defaultStatus, tags, onClose, onSave, onDelete }) {
     if (!mounted.current) return;
     if (latest) {
       setForm((f) => ({ ...f, latestChap: String(latest) }));
-      setLookup({ loading: false, failed: [], message: `Filled from ${from}: ${r.title}. Latest chapter ${fmtChap(latest)} (MangaDex).` });
+      setLookup({
+        loading: false,
+        failed: [],
+        message: `Filled from ${from}: ${r.title}. Latest chapter ${fmtChap(latest)} (MangaDex).`,
+      });
     } else {
       setLookup({
         loading: false,
@@ -845,6 +922,7 @@ function StoryModal({ story, defaultStatus, tags, onClose, onSave, onDelete }) {
       ...f,
       title,
       category: searchFilter === 'novels' ? 'Novel' : searchFilter === 'comics' ? 'Comic' : f.category,
+      format: searchFilter === 'novels' ? 'Web Novel' : f.format,
     }));
     setResults([]);
     setTitleError('');
@@ -858,7 +936,14 @@ function StoryModal({ story, defaultStatus, tags, onClose, onSave, onDelete }) {
       setTitleError('Title is required.');
       return;
     }
-    onSave({ ...form, title });
+    const { genresText, ...rest } = form;
+    onSave({
+      ...rest,
+      title,
+      author: String(form.author ?? '').trim(),
+      genres: normalizeGenres(String(genresText ?? '').split(',')),
+      rating: form.rating === '' ? 0 : Number(form.rating) || 0,
+    });
   };
 
   const noteLabel =
@@ -927,24 +1012,56 @@ function StoryModal({ story, defaultStatus, tags, onClose, onSave, onDelete }) {
                 </button>
               ))}
             </div>
-            <div className="relative">
-              <Search size={15} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
-              <input
-                className={`${inputFull} pl-9 pr-9`}
-                placeholder="Search a title, e.g. Solo Leveling"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    searchNow.current = true;
-                    setSearchNonce((n) => n + 1);
+            <div className="flex gap-2">
+              <div
+                role="group"
+                aria-label="Search by"
+                className="inline-flex shrink-0 rounded-lg bg-slate-100 p-1 dark:bg-slate-800"
+              >
+                {[
+                  ['title', 'Title'],
+                  ['author', 'Author'],
+                ].map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    aria-pressed={searchMode === key}
+                    onClick={() => setSearchMode(key)}
+                    className={`h-8 rounded-md px-2.5 text-xs font-medium ${
+                      searchMode === key ? 'bg-white shadow-sm dark:bg-slate-900' : 'text-slate-500'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <div className="relative flex-1 min-w-0">
+                <Search
+                  size={15}
+                  className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400"
+                />
+                <input
+                  className={`${inputFull} pl-9 pr-9`}
+                  placeholder={
+                    searchMode === 'author' ? 'Author name, e.g. Chugong' : 'Search a title, e.g. Solo Leveling'
                   }
-                }}
-              />
-              {lookup.loading && (
-                <Loader2 size={15} className="absolute right-3 top-1/2 -translate-y-1/2 animate-spin text-slate-400" />
-              )}
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      searchNow.current = true;
+                      setSearchNonce((n) => n + 1);
+                    }
+                  }}
+                />
+                {lookup.loading && (
+                  <Loader2
+                    size={15}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 animate-spin text-slate-400"
+                  />
+                )}
+              </div>
             </div>
 
             {lookup.message && <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">{lookup.message}</p>}
@@ -962,7 +1079,7 @@ function StoryModal({ story, defaultStatus, tags, onClose, onSave, onDelete }) {
                       <span className="min-w-0">
                         <span className="block text-sm font-medium truncate">{r.title}</span>
                         <span className="block text-[11px] text-slate-500 truncate">
-                          {[r.year, r.statusLabel, r.chapters ? `${fmtChap(r.chapters)} ch` : '']
+                          {[r.author, r.year, r.statusLabel, r.chapters ? `${fmtChap(r.chapters)} ch` : '']
                             .filter(Boolean)
                             .join(' · ')}
                         </span>
@@ -1099,6 +1216,71 @@ function StoryModal({ story, defaultStatus, tags, onClose, onSave, onDelete }) {
               value={form.latestChap}
               onChange={(e) => patch({ latestChap: e.target.value })}
             />
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 gap-3">
+          <div className="col-span-2">
+            <label className={labelCls} htmlFor="f-author">
+              Author
+            </label>
+            <input
+              id="f-author"
+              className={inputFull}
+              value={form.author}
+              placeholder="Writer / artist"
+              onChange={(e) => patch({ author: e.target.value })}
+            />
+          </div>
+          <div>
+            <label className={labelCls} htmlFor="f-format">
+              Format
+            </label>
+            <select
+              id="f-format"
+              className={inputFull}
+              value={form.format}
+              onChange={(e) => patch({ format: e.target.value })}
+            >
+              <option value="">—</option>
+              {FORMATS.map((f) => (
+                <option key={f} value={f}>
+                  {f}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label className={labelCls} htmlFor="f-rating">
+              My rating (0–10)
+            </label>
+            <input
+              id="f-rating"
+              type="number"
+              min="0"
+              max="10"
+              step="0.5"
+              inputMode="decimal"
+              className={inputFull}
+              placeholder="Optional"
+              value={form.rating}
+              onChange={(e) => patch({ rating: e.target.value })}
+            />
+          </div>
+          <div className="col-span-2">
+            <label className={labelCls} htmlFor="f-genres">
+              Genres
+            </label>
+            <input
+              id="f-genres"
+              className={inputFull}
+              value={form.genresText}
+              placeholder="Action, Fantasy, Isekai"
+              onChange={(e) => patch({ genresText: e.target.value })}
+            />
+            <p className="mt-1 text-[11px] text-slate-400">
+              Separate with commas. Filled automatically from search results.
+            </p>
           </div>
         </div>
 
@@ -1447,7 +1629,9 @@ function BackupModal({ stories, tags, snapshots, onClose, onImport, onRestore })
           </div>
           <button
             type="button"
-            className={mode === 'replace' ? `${btnBase} h-10 px-3.5 bg-red-600 text-white hover:bg-red-500` : btnPrimary}
+            className={
+              mode === 'replace' ? `${btnBase} h-10 px-3.5 bg-red-600 text-white hover:bg-red-500` : btnPrimary
+            }
             disabled={!importText.trim()}
             onClick={runImport}
           >
@@ -1520,9 +1704,11 @@ const friendlyAuthError = (err) => {
   const m = (err && err.message) || '';
   if (/invalid login credentials/i.test(m)) return 'Wrong email or password.';
   if (/email not confirmed/i.test(m)) return 'Please confirm your email first — check your inbox for the link.';
-  if (/already registered|already exists/i.test(m)) return 'An account with this email already exists. Sign in instead.';
+  if (/already registered|already exists/i.test(m))
+    return 'An account with this email already exists. Sign in instead.';
   if (/rate limit|too many/i.test(m)) return 'Too many attempts. Please wait a minute and try again.';
-  if (/failed to fetch|network/i.test(m)) return 'Could not reach the account server. Check your connection and try again.';
+  if (/failed to fetch|network/i.test(m))
+    return 'Could not reach the account server. Check your connection and try again.';
   return m || 'Something went wrong. Please try again.';
 };
 
@@ -1655,7 +1841,8 @@ function AccountModal({ user, initialView, cloud, onClose, onSyncNow, onSignOut 
             device.
           </p>
           <p className="mt-3 text-xs text-slate-400">
-            Site owner: this build was made without VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY. Add them in Vercel (Production) and redeploy.
+            Site owner: this build was made without VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY. Add them in Vercel
+            (Production) and redeploy.
           </p>
         </div>
       </Modal>
@@ -1923,9 +2110,8 @@ function Napchote() {
   const [owner, setOwner] = useState(initial.owner);
 
   const [searchQuery, setSearchQuery] = useState('');
-  const [selectedCategory, setSelectedCategory] = useState('All');
   const [selectedStatus, setSelectedStatus] = useState('All');
-  const [selectedTags, setSelectedTags] = useState([]);
+  const [filters, setFilters] = useState(EMPTY_FILTERS);
   const [sortBy, setSortBy] = useState('recent');
   const [showFilters, setShowFilters] = useState(false);
 
@@ -2154,24 +2340,25 @@ function Napchote() {
   }, [liveStories]);
 
   const visible = useMemo(
-    () => filterAndSort(liveStories, { searchQuery, selectedCategory, selectedStatus, selectedTags, sortBy }),
-    [liveStories, searchQuery, selectedCategory, selectedStatus, selectedTags, sortBy],
+    () => filterAndSort(liveStories, { searchQuery, selectedStatus, filters, sortBy }),
+    [liveStories, searchQuery, selectedStatus, filters, sortBy],
   );
 
-  const activeFilterCount = (selectedCategory !== 'All' ? 1 : 0) + selectedTags.length;
-  const hasAnyFilter =
-    searchQuery.trim() !== '' || selectedCategory !== 'All' || selectedStatus !== 'All' || selectedTags.length > 0;
+  const activeFilterCount = countActiveFilters(filters);
+  const hasAnyFilter = searchQuery.trim() !== '' || selectedStatus !== 'All' || activeFilterCount > 0;
+  const genreOptions = useMemo(() => collectGenres(liveStories), [liveStories]);
   const withNewChapters = liveStories.filter((s) => s.status !== 'Plan to Read' && newChapters(s) > 0).length;
 
   const resetFilters = useCallback(() => {
     setSearchQuery('');
-    setSelectedCategory('All');
     setSelectedStatus('All');
-    setSelectedTags([]);
+    setFilters(EMPTY_FILTERS);
   }, []);
 
-  const toggleFilterTag = useCallback((id) => {
-    setSelectedTags((cur) => (cur.includes(id) ? cur.filter((t) => t !== id) : [...cur, id]));
+  // Clicking an author on a card narrows the library to that author.
+  const showAuthor = useCallback((name) => {
+    setSearchQuery(name);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   }, []);
 
   const plusOne = useCallback((id) => {
@@ -2191,7 +2378,14 @@ function Napchote() {
       setStories((list) =>
         list.map((s) =>
           s.id === id
-            ? { ...s, status: 'Reading', currentChap: 1, latestChap: Math.max(s.latestChap, 1), lastReadAt: ts, updatedAt: ts }
+            ? {
+                ...s,
+                status: 'Reading',
+                currentChap: 1,
+                latestChap: Math.max(s.latestChap, 1),
+                lastReadAt: ts,
+                updatedAt: ts,
+              }
             : s,
         ),
       );
@@ -2260,9 +2454,7 @@ function Napchote() {
         }
         const ts = nowIso();
         setStories((list) =>
-          list.map((s) =>
-            s.id === story.id ? { ...s, latestChap: Math.max(n, s.currentChap), updatedAt: ts } : s,
-          ),
+          list.map((s) => (s.id === story.id ? { ...s, latestChap: Math.max(n, s.currentChap), updatedAt: ts } : s)),
         );
         showToast(`“${story.title}”: latest chapter ${fmtChap(n)}.`);
       } catch {
@@ -2288,7 +2480,11 @@ function Napchote() {
         isLive(s) && s.tags.includes(id) ? { ...s, tags: s.tags.filter((t) => t !== id), updatedAt: ts } : s,
       ),
     );
-    setSelectedTags((list) => list.filter((t) => t !== id));
+    setFilters((f) => {
+      const states = { ...(f.states || {}) };
+      delete states[tagKey(id)];
+      return { ...f, states };
+    });
   }, []);
 
   // Replace the live shelf with `incoming` (used by import-replace and snapshot restore).
@@ -2322,7 +2518,10 @@ function Napchote() {
         });
         setTags((list) => {
           const ids = new Set(list.filter(isLive).map((t) => t.id));
-          return mergeTags(list, incomingTags.filter((t) => !ids.has(t.id)).map((t) => ({ ...t, updatedAt: ts })));
+          return mergeTags(
+            list,
+            incomingTags.filter((t) => !ids.has(t.id)).map((t) => ({ ...t, updatedAt: ts })),
+          );
         });
       }
       resetFilters();
@@ -2385,12 +2584,15 @@ function Napchote() {
             </div>
 
             <div className="relative order-last w-full sm:order-none sm:w-auto sm:flex-1">
-              <Search size={16} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+              <Search
+                size={16}
+                className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400"
+              />
               <input
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search titles and notes…"
+                placeholder="Search titles, authors and notes…"
                 aria-label="Search stories"
                 className={`${inputFull} pl-9 pr-9 bg-slate-100 border-transparent dark:bg-slate-900 dark:border-slate-800`}
               />
@@ -2478,66 +2680,18 @@ function Napchote() {
             </div>
 
             {showFilters && (
-              <div className="mt-3 space-y-3">
-                <div className="flex items-center gap-2 overflow-x-auto pb-0.5 [scrollbar-width:none]">
-                  <span className="text-xs text-slate-400 shrink-0 w-16">Category</span>
-                  {['All', ...CATEGORIES].map((c) => (
-                    <button
-                      key={c}
-                      type="button"
-                      className={pill(selectedCategory === c)}
-                      onClick={() => setSelectedCategory(c)}
-                      aria-pressed={selectedCategory === c}
-                    >
-                      {c}
-                    </button>
-                  ))}
-                </div>
-
-                <div className="flex items-center gap-2 overflow-x-auto pb-0.5 [scrollbar-width:none]">
-                  <span className="text-xs text-slate-400 shrink-0 w-16">Tags</span>
-                  {liveTags.length === 0 && <span className="text-xs text-slate-400">None yet</span>}
-                  {liveTags.map((t) => {
-                    const on = selectedTags.includes(t.id);
-                    return (
-                      <button
-                        key={t.id}
-                        type="button"
-                        className={pill(on)}
-                        onClick={() => toggleFilterTag(t.id)}
-                        aria-pressed={on}
-                      >
-                        {on ? <Check size={12} /> : <span className={`h-2 w-2 rounded-full ${TAG_DOT_COLORS[t.color]}`} />}
-                        {t.name}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                <div className="flex items-center gap-2">
-                  <span className="text-xs text-slate-400 shrink-0 w-16">Sort</span>
-                  <select
-                    value={sortBy}
-                    onChange={(e) => setSortBy(e.target.value)}
-                    aria-label="Sort stories"
-                    className={`${inputBase} h-8 text-xs sm:text-xs w-auto py-0`}
-                  >
-                    <option value="recent">Recently updated</option>
-                    <option value="neglected">Longest neglected</option>
-                    <option value="newchaps">Most new chapters</option>
-                    <option value="title">Title A–Z</option>
-                  </select>
-                  {hasAnyFilter && (
-                    <button
-                      type="button"
-                      onClick={resetFilters}
-                      className="ml-auto inline-flex items-center gap-1 text-xs font-medium text-indigo-600 hover:underline dark:text-indigo-400"
-                    >
-                      <RotateCcw size={12} /> Reset filters
-                    </button>
-                  )}
-                </div>
-              </div>
+              <FilterPanel
+                filters={filters}
+                setFilters={setFilters}
+                genres={genreOptions}
+                tags={liveTags}
+                sortBy={sortBy}
+                setSortBy={setSortBy}
+                onClearAll={resetFilters}
+                canClear={hasAnyFilter}
+                pill={pill}
+                selectClass={`${inputBase} h-8 text-xs sm:text-xs w-auto py-0`}
+              />
             )}
           </div>
         </header>
@@ -2574,6 +2728,7 @@ function Napchote() {
                   onOpen={(story) => setEditing({ story })}
                   onPlusOne={plusOne}
                   onStart={startReading}
+                  onAuthor={showAuthor}
                   onRefresh={refreshLatest}
                   refreshing={refreshingId === s.id}
                 />
@@ -2600,7 +2755,11 @@ function Napchote() {
                       <Plus size={15} /> Add your first story
                     </button>
                     {supabase && !userId && (
-                      <button type="button" className={btnSecondary} onClick={() => setAccountModal({ view: 'signin' })}>
+                      <button
+                        type="button"
+                        className={btnSecondary}
+                        onClick={() => setAccountModal({ view: 'signin' })}
+                      >
                         <LogIn size={15} /> Sign in to load your shelf
                       </button>
                     )}
@@ -2628,14 +2787,16 @@ function Napchote() {
 
         {/* Toast */}
         {toast && (
-          <div
-            key={toast.key}
-            className="fixed bottom-5 left-1/2 -translate-x-1/2 z-40 w-[calc(100%-2rem)] max-w-sm"
-          >
+          <div key={toast.key} className="fixed bottom-5 left-1/2 -translate-x-1/2 z-40 w-[calc(100%-2rem)] max-w-sm">
             <div className="flex items-center gap-2 rounded-xl bg-slate-900 px-4 py-3 text-sm text-white shadow-lg dark:bg-white dark:text-slate-900">
               <Check size={16} className="shrink-0" />
               <span className="flex-1">{toast.msg}</span>
-              <button type="button" onClick={() => setToast(null)} aria-label="Dismiss" className="opacity-60 hover:opacity-100">
+              <button
+                type="button"
+                onClick={() => setToast(null)}
+                aria-label="Dismiss"
+                className="opacity-60 hover:opacity-100"
+              >
                 <X size={15} />
               </button>
             </div>
