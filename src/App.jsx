@@ -1,18 +1,62 @@
-import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createClient } from '@supabase/supabase-js';
 import {
-  BookOpen, Plus, Search, Sun, Moon, Tag, X, Trash2, ExternalLink, Bell, Play,
-  Upload, Copy, SlidersHorizontal, Loader2, Check, RotateCcw, Database, ChevronDown, AlertTriangle,
+  AlertTriangle,
+  Bell,
+  BookOpen,
+  Check,
+  ChevronDown,
+  Cloud,
+  CloudOff,
+  Copy,
+  Database,
+  ExternalLink,
+  KeyRound,
+  Loader2,
+  Lock,
+  LogIn,
+  LogOut,
+  Mail,
+  Moon,
+  Play,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  SlidersHorizontal,
+  Sun,
+  Tags,
+  Trash2,
+  Upload,
+  X,
 } from 'lucide-react';
 
-/* ============================================================
-   Constants & pure helpers
-   ============================================================ */
-const STORAGE_KEY = 'reading-tracker.v1';
+/* ------------------------------------------------------------------ */
+/* Supabase (optional — the app works fully offline without it)        */
+/* ------------------------------------------------------------------ */
+
+const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL || '';
+const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY || '';
+
+let supabase = null;
+try {
+  supabase = SUPABASE_URL && SUPABASE_ANON_KEY ? createClient(SUPABASE_URL, SUPABASE_ANON_KEY) : null;
+} catch {
+  supabase = null;
+}
+
+/* ------------------------------------------------------------------ */
+/* Constants                                                           */
+/* ------------------------------------------------------------------ */
+
+const CLOUD_TABLE = 'libraries';
+const STORAGE_KEY = 'napchote.v2';
+const LEGACY_STORAGE_KEY = 'reading-tracker.v1';
 const CATEGORIES = ['Comic', 'Novel', 'Other'];
 const STATUSES = ['Reading', 'Plan to Read', 'Waiting', 'On Hold', 'Completed'];
-const DAY = 86400000;
+const DAY_MS = 86400000;
 
-const TAG_COLORS = {
+const TAG_CHIP_COLORS = {
   red: 'bg-red-50 text-red-700 dark:bg-red-500/15 dark:text-red-300',
   orange: 'bg-orange-50 text-orange-700 dark:bg-orange-500/15 dark:text-orange-300',
   amber: 'bg-amber-50 text-amber-800 dark:bg-amber-500/15 dark:text-amber-300',
@@ -23,11 +67,20 @@ const TAG_COLORS = {
   pink: 'bg-pink-50 text-pink-700 dark:bg-pink-500/15 dark:text-pink-300',
   slate: 'bg-slate-100 text-slate-700 dark:bg-slate-700/50 dark:text-slate-300',
 };
-const TAG_DOTS = {
-  red: 'bg-red-500', orange: 'bg-orange-500', amber: 'bg-amber-500', emerald: 'bg-emerald-500',
-  cyan: 'bg-cyan-500', blue: 'bg-blue-500', violet: 'bg-violet-500', pink: 'bg-pink-500', slate: 'bg-slate-500',
+
+const TAG_DOT_COLORS = {
+  red: 'bg-red-500',
+  orange: 'bg-orange-500',
+  amber: 'bg-amber-500',
+  emerald: 'bg-emerald-500',
+  cyan: 'bg-cyan-500',
+  blue: 'bg-blue-500',
+  violet: 'bg-violet-500',
+  pink: 'bg-pink-500',
+  slate: 'bg-slate-500',
 };
-const STATUS_STYLES = {
+
+const STATUS_COLORS = {
   Reading: 'bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300',
   'Plan to Read': 'bg-sky-50 text-sky-700 dark:bg-sky-500/15 dark:text-sky-300',
   Waiting: 'bg-amber-50 text-amber-800 dark:bg-amber-500/15 dark:text-amber-300',
@@ -35,65 +88,6 @@ const STATUS_STYLES = {
   Completed: 'bg-violet-50 text-violet-700 dark:bg-violet-500/15 dark:text-violet-300',
 };
 
-const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
-const nowISO = () => new Date().toISOString();
-const daysAgoISO = (d) => new Date(Date.now() - d * DAY).toISOString();
-const toTime = (iso) => {
-  const t = iso ? new Date(iso).getTime() : NaN;
-  return Number.isFinite(t) ? t : 0;
-};
-const daysSince = (iso) => {
-  const t = toTime(iso);
-  return t ? Math.max(0, Math.floor((Date.now() - t) / DAY)) : null;
-};
-const toNum = (v, fallback = 0) => {
-  const n = parseFloat(v);
-  return Number.isFinite(n) && n >= 0 ? n : fallback;
-};
-const fmtChap = (n) => (Number.isInteger(n) ? String(n) : String(Math.round(n * 10) / 10));
-const newChaps = (s) => Math.max(0, (s.latestChap || 0) - (s.currentChap || 0));
-const refTime = (s) => toTime(s.lastReadAt) || toTime(s.addedAt);
-const hashHue = (str = '') => {
-  let h = 0;
-  for (let i = 0; i < str.length; i++) h = (h * 31 + str.charCodeAt(i)) % 360;
-  return h;
-};
-
-const readStore = () => {
-  try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    return raw ? JSON.parse(raw) : null;
-  } catch {
-    return null;
-  }
-};
-const writeStore = (data) => {
-  try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
-  } catch {
-    /* storage unavailable: app keeps working in memory */
-  }
-};
-
-const normalizeStory = (s = {}) => ({
-  id: s.id ? String(s.id) : uid(),
-  title: String(s.title || 'Untitled').trim() || 'Untitled',
-  coverUrl: String(s.coverUrl || ''),
-  category: CATEGORIES.includes(s.category) ? s.category : 'Other',
-  status: STATUSES.includes(s.status) ? s.status : 'Plan to Read',
-  currentChap: toNum(s.currentChap),
-  latestChap: Math.max(toNum(s.latestChap), toNum(s.currentChap)),
-  lastReadAt: s.lastReadAt || null,
-  addedAt: s.addedAt || s.lastReadAt || nowISO(),
-  sourceUrl: String(s.sourceUrl || ''),
-  tags: Array.isArray(s.tags) ? [...new Set(s.tags.map(String))] : [],
-  recapNote: String(s.recapNote || ''),
-});
-const normalizeTag = (t) => ({ id: String(t.id), name: String(t.name).trim(), color: TAG_DOTS[t.color] ? t.color : 'slate' });
-
-/* ============================================================
-   Seed data
-   ============================================================ */
 const DEFAULT_TAGS = [
   { id: 't-action', name: 'Action', color: 'red' },
   { id: 't-romance', name: 'Romance', color: 'pink' },
@@ -104,126 +98,309 @@ const DEFAULT_TAGS = [
   { id: 't-mystery', name: 'Mystery', color: 'blue' },
 ];
 
-const makeSeed = () => [
-  {
-    title: "Omniscient Reader's Viewpoint", category: 'Comic', status: 'Reading',
-    currentChap: 212, latestChap: 218, lastReadAt: daysAgoISO(3), addedAt: daysAgoISO(120),
-    sourceUrl: 'https://www.webtoons.com', tags: ['t-action', 't-fantasy', 't-system'],
-    recapNote: 'Dokja and the party just cleared the Demon Realm scenario. Yoo Joonghyuk is starting to suspect what Dokja knows about the ending.',
-  },
-  {
-    title: 'Lord of the Mysteries', category: 'Novel', status: 'Reading',
-    currentChap: 640, latestChap: 1432, lastReadAt: daysAgoISO(18), addedAt: daysAgoISO(200),
-    sourceUrl: 'https://www.webnovel.com', tags: ['t-mystery', 't-fantasy'],
-    recapNote: 'Klein has left Tingen and lives as Sherlock Moriarty in Backlund. The Tarot Club just met to trade potion formulas.',
-  },
-  {
-    title: 'Shadow Slave', category: 'Novel', status: 'Waiting',
-    currentChap: 1980, latestChap: 1980, lastReadAt: daysAgoISO(9), addedAt: daysAgoISO(300),
-    sourceUrl: 'https://www.webnovel.com', tags: ['t-action', 't-system', 't-fantasy'],
-    recapNote: 'Caught up. Sunny is in the middle of the Godgrave arc — waiting on daily releases.',
-  },
-  {
-    title: 'Blue Lock', category: 'Comic', status: 'Waiting',
-    currentChap: 280, latestChap: 284, lastReadAt: daysAgoISO(41), addedAt: daysAgoISO(400),
-    sourceUrl: 'https://mangadex.org', tags: ['t-action'],
-    recapNote: 'Neo Egoist League — Isagi is fighting for a starting spot on Bastard München.',
-  },
-  {
-    title: "Frieren: Beyond Journey's End", category: 'Comic', status: 'Plan to Read',
-    currentChap: 0, latestChap: 140, lastReadAt: null, addedAt: daysAgoISO(6),
-    sourceUrl: 'https://mangadex.org', tags: ['t-fantasy'],
-    recapNote: 'Recommended by a friend after the anime — quiet, melancholic fantasy about time and memory.',
-  },
-  {
-    title: 'Reverend Insanity', category: 'Novel', status: 'Plan to Read',
-    currentChap: 0, latestChap: 2334, lastReadAt: null, addedAt: daysAgoISO(25),
-    sourceUrl: 'https://www.novelupdates.com', tags: ['t-xianxia'],
-    recapNote: 'Seen on r/noveltranslations as the best villain-MC xianxia. Want a ruthless protagonist for a change.',
-  },
-].map(normalizeStory);
+// Demo stories shipped by the old v1 app — dropped when migrating old data.
+const LEGACY_DEMO_STORIES = [
+  ["Omniscient Reader's Viewpoint", 'Dokja and the party'],
+  ['Lord of the Mysteries', 'Klein has left Tingen'],
+  ['Shadow Slave', 'Caught up. Sunny'],
+  ['Blue Lock', 'Neo Egoist League'],
+  ["Frieren: Beyond Journey's End", 'Recommended by a friend after the anime'],
+  ['Reverend Insanity', 'Seen on r/noveltranslations'],
+];
 
-/* ============================================================
-   Filtering (pure, easy to verify)
-   ============================================================ */
-function filterStories(stories, { searchQuery, selectedCategory, selectedStatus, selectedTags, sortBy }) {
+const isLegacyDemo = (s) =>
+  LEGACY_DEMO_STORIES.some(
+    ([title, note]) => s && s.title === title && String(s.recapNote || '').startsWith(note),
+  );
+
+/* ------------------------------------------------------------------ */
+/* Helpers                                                             */
+/* ------------------------------------------------------------------ */
+
+const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
+const nowIso = () => new Date().toISOString();
+
+const toTime = (v) => {
+  const t = v ? new Date(v).getTime() : NaN;
+  return Number.isFinite(t) ? t : 0;
+};
+
+const daysSince = (v) => {
+  const t = toTime(v);
+  return t ? Math.max(0, Math.floor((Date.now() - t) / DAY_MS)) : null;
+};
+
+const toChapter = (v, fallback = 0) => {
+  const n = parseFloat(v);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
+};
+
+const fmtChap = (n) => (Number.isInteger(n) ? String(n) : String(Math.round(n * 10) / 10));
+const newChapters = (s) => Math.max(0, (s.latestChap || 0) - (s.currentChap || 0));
+const activityTime = (s) => toTime(s.lastReadAt) || toTime(s.addedAt);
+
+const hueFromString = (str = '') => {
+  let h = 0;
+  for (let i = 0; i < str.length; i++) h = (h * 31 + str.charCodeAt(i)) % 360;
+  return h;
+};
+
+const isValidEmail = (v) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(v).trim());
+
+const fmtClock = (v) => {
+  const t = toTime(v);
+  return t ? new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
+};
+
+const normalizeStory = (s = {}) => {
+  const addedAt = s.addedAt || s.lastReadAt || nowIso();
+  return {
+    id: s.id ? String(s.id) : uid(),
+    title: String(s.title || 'Untitled').trim() || 'Untitled',
+    coverUrl: String(s.coverUrl || ''),
+    category: CATEGORIES.includes(s.category) ? s.category : 'Other',
+    status: STATUSES.includes(s.status) ? s.status : 'Plan to Read',
+    currentChap: toChapter(s.currentChap),
+    latestChap: Math.max(toChapter(s.latestChap), toChapter(s.currentChap)),
+    lastReadAt: s.lastReadAt || null,
+    addedAt,
+    updatedAt: s.updatedAt || s.lastReadAt || addedAt,
+    sourceUrl: String(s.sourceUrl || ''),
+    tags: Array.isArray(s.tags) ? [...new Set(s.tags.map(String))] : [],
+    recapNote: String(s.recapNote || ''),
+  };
+};
+
+const normalizeTag = (t) => ({
+  id: String(t.id),
+  name: String(t.name).trim(),
+  color: TAG_DOT_COLORS[t.color] ? t.color : 'slate',
+});
+
+const normalizeStories = (list) =>
+  Array.isArray(list) ? list.filter((s) => s && typeof s === 'object').map(normalizeStory) : [];
+
+const normalizeTags = (list) =>
+  Array.isArray(list) ? list.filter((t) => t && t.id && t.name).map(normalizeTag) : [];
+
+// Merge two lists by id, keeping the item with the higher score (default: newest updatedAt).
+const mergeById = (a, b, score = (x) => toTime(x.updatedAt)) => {
+  const map = new Map();
+  [...a, ...b].forEach((item) => {
+    const prev = map.get(item.id);
+    if (!prev || score(item) > score(prev)) map.set(item.id, item);
+  });
+  return [...map.values()];
+};
+
+const readStorage = (key) => {
+  try {
+    const raw = window.localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+};
+
+const writeStorage = (data) => {
+  try {
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+  } catch {
+    /* storage full or blocked — ignore */
+  }
+};
+
+function loadInitialState() {
+  let saved = readStorage(STORAGE_KEY);
+  if (!saved) {
+    const legacy = readStorage(LEGACY_STORAGE_KEY);
+    if (legacy && Array.isArray(legacy.stories)) {
+      saved = { ...legacy, stories: legacy.stories.filter((s) => !isLegacyDemo(s)), owner: null };
+    }
+  }
+
+  let prefersDark = true;
+  try {
+    prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+  } catch {
+    /* ignore */
+  }
+
+  if (saved && Array.isArray(saved.stories)) {
+    const tags = normalizeTags(saved.tags);
+    return {
+      stories: normalizeStories(saved.stories),
+      tags: Array.isArray(saved.tags) ? tags : DEFAULT_TAGS,
+      dark: typeof saved.dark === 'boolean' ? saved.dark : prefersDark,
+      owner: saved.owner ? String(saved.owner) : null,
+    };
+  }
+  return { stories: [], tags: DEFAULT_TAGS, dark: prefersDark, owner: null };
+}
+
+function filterAndSort(stories, { searchQuery, selectedCategory, selectedStatus, selectedTags, sortBy }) {
   const q = searchQuery.trim().toLowerCase();
-  const result = stories.filter((story) => {
+  const list = stories.filter((s) => {
     if (q) {
-      const inTitle = story.title.toLowerCase().includes(q);
-      const inNote = story.recapNote.toLowerCase().includes(q);
+      const inTitle = s.title.toLowerCase().includes(q);
+      const inNote = s.recapNote.toLowerCase().includes(q);
       if (!inTitle && !inNote) return false;
     }
-    if (selectedCategory !== 'All' && story.category !== selectedCategory) return false;
-    if (selectedStatus !== 'All' && story.status !== selectedStatus) return false;
-    if (selectedTags.length > 0 && !selectedTags.every((t) => story.tags.includes(t))) return false;
+    if (selectedCategory !== 'All' && s.category !== selectedCategory) return false;
+    if (selectedStatus !== 'All' && s.status !== selectedStatus) return false;
+    if (selectedTags.length > 0 && !selectedTags.every((t) => s.tags.includes(t))) return false;
     return true;
   });
+
   const sorters = {
-    neglected: (a, b) => refTime(a) - refTime(b),
-    recent: (a, b) => refTime(b) - refTime(a),
-    newchaps: (a, b) => newChaps(b) - newChaps(a) || refTime(a) - refTime(b),
+    neglected: (a, b) => activityTime(a) - activityTime(b),
+    recent: (a, b) => activityTime(b) - activityTime(a),
+    newchaps: (a, b) => newChapters(b) - newChapters(a) || activityTime(a) - activityTime(b),
     title: (a, b) => a.title.localeCompare(b.title),
   };
-  return result.sort(sorters[sortBy] || sorters.recent);
+  return list.sort(sorters[sortBy] || sorters.recent);
 }
 
-/* ============================================================
-   MangaDex (optional, fully guarded)
-   ============================================================ */
-async function searchMangaDex(query) {
-  const url = 'https://api.mangadex.org/manga?limit=8&includes[]=cover_art'
-    + '&contentRating[]=safe&contentRating[]=suggestive&order[relevance]=desc'
-    + `&title=${encodeURIComponent(query)}`;
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`MangaDex responded with ${res.status}`);
-  const json = await res.json();
-  const list = Array.isArray(json && json.data) ? json.data : [];
-  return list.map((m) => {
-    const a = (m && m.attributes) || {};
-    const titles = a.title || {};
-    const title = titles.en || Object.values(titles)[0] || 'Untitled';
-    const cover = (m.relationships || []).find((r) => r && r.type === 'cover_art');
-    const file = cover && cover.attributes && cover.attributes.fileName;
-    return {
-      id: String(m.id),
-      title: String(title),
-      year: a.year || '',
-      lastChapter: toNum(a.lastChapter, 0),
-      coverUrl: file ? `https://uploads.mangadex.org/covers/${m.id}/${file}.256.jpg` : '',
-    };
+/* ------------------------------------------------------------------ */
+/* AniList quick fill                                                  */
+/* ------------------------------------------------------------------ */
+
+const ANILIST_QUERY = `
+query ($search: String) {
+  Page(perPage: 8) {
+    media(search: $search, type: MANGA, sort: SEARCH_MATCH, isAdult: false) {
+      id
+      format
+      status
+      chapters
+      siteUrl
+      genres
+      startDate { year }
+      title { english romaji }
+      coverImage { large }
+    }
+  }
+}`;
+
+const ANILIST_FORMATS = { MANGA: 'Manga', NOVEL: 'Light novel', ONE_SHOT: 'One-shot' };
+const ANILIST_STATUSES = {
+  FINISHED: 'Finished',
+  RELEASING: 'Ongoing',
+  NOT_YET_RELEASED: 'Upcoming',
+  CANCELLED: 'Cancelled',
+  HIATUS: 'Hiatus',
+};
+
+async function searchAniList(search) {
+  const res = await fetch('https://graphql.anilist.co', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({ query: ANILIST_QUERY, variables: { search } }),
   });
+  if (res.status === 429) throw new Error('RATE_LIMIT');
+
+  let json = null;
+  try {
+    json = await res.json();
+  } catch {
+    json = null;
+  }
+  if (!res.ok || !json || (Array.isArray(json.errors) && json.errors.length)) {
+    throw new Error('BAD_RESPONSE');
+  }
+
+  const media = json.data && json.data.Page && Array.isArray(json.data.Page.media) ? json.data.Page.media : [];
+  return media.map((m) => ({
+    id: String(m.id),
+    title: String((m.title && (m.title.english || m.title.romaji)) || 'Untitled'),
+    altTitle:
+      m.title && m.title.english && m.title.romaji && m.title.english !== m.title.romaji
+        ? String(m.title.romaji)
+        : '',
+    category: m.format === 'NOVEL' ? 'Novel' : 'Comic',
+    formatLabel: ANILIST_FORMATS[m.format] || 'Comic',
+    statusLabel: ANILIST_STATUSES[m.status] || '',
+    year: (m.startDate && m.startDate.year) || '',
+    chapters: toChapter(m.chapters, 0),
+    genres: Array.isArray(m.genres) ? m.genres.map(String) : [],
+    coverUrl: (m.coverImage && m.coverImage.large) || '',
+    siteUrl: m.siteUrl || `https://anilist.co/manga/${m.id}`,
+  }));
 }
 
-/* ============================================================
-   Shared styles
-   ============================================================ */
-const BTN = 'inline-flex items-center justify-center gap-1.5 rounded-lg text-sm font-medium transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed';
-const BTN_PRIMARY = `${BTN} h-10 px-3.5 bg-indigo-600 text-white hover:bg-indigo-500 active:bg-indigo-700`;
-const BTN_SOFT = `${BTN} h-10 px-3 bg-slate-100 text-slate-700 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700`;
-const BTN_GHOST = `${BTN} h-10 px-3 text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800`;
-const BTN_ICON = `${BTN} h-10 w-10 text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800`;
-const FIELD = 'h-10 rounded-lg border border-slate-200 bg-white px-3 text-base sm:text-sm text-slate-900 placeholder-slate-400 '
-  + 'focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent '
-  + 'dark:bg-slate-900 dark:border-slate-700 dark:text-slate-100 dark:placeholder-slate-500';
-const INPUT = `${FIELD} w-full`;
-const LABEL = 'block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1.5';
-const pillCls = (on) => `inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 h-8 text-xs font-medium border transition-colors ${on
-  ? 'bg-slate-900 text-white border-slate-900 dark:bg-white dark:text-slate-900 dark:border-white'
-  : 'bg-white text-slate-600 border-slate-200 hover:border-slate-300 hover:text-slate-900 dark:bg-slate-900 dark:text-slate-300 dark:border-slate-700 dark:hover:border-slate-500 dark:hover:text-white'}`;
+/* ------------------------------------------------------------------ */
+/* Shared styles                                                       */
+/* ------------------------------------------------------------------ */
 
-/* ============================================================
-   Small components
-   ============================================================ */
+const btnBase =
+  'inline-flex items-center justify-center gap-1.5 rounded-lg text-sm font-medium transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed';
+const btnPrimary = `${btnBase} h-10 px-3.5 bg-indigo-600 text-white hover:bg-indigo-500 active:bg-indigo-700`;
+const btnSecondary = `${btnBase} h-10 px-3 bg-slate-100 text-slate-700 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700`;
+const btnGhost = `${btnBase} h-10 px-3 text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800`;
+const btnIcon = `${btnBase} h-10 w-10 text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800`;
+const inputBase =
+  'h-10 rounded-lg border border-slate-200 bg-white px-3 text-base sm:text-sm text-slate-900 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent dark:bg-slate-900 dark:border-slate-700 dark:text-slate-100 dark:placeholder-slate-500';
+const inputFull = `${inputBase} w-full`;
+const labelCls = 'block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1.5';
+const pill = (active) =>
+  `inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 h-8 text-xs font-medium border transition-colors ${
+    active
+      ? 'bg-slate-900 text-white border-slate-900 dark:bg-white dark:text-slate-900 dark:border-white'
+      : 'bg-white text-slate-600 border-slate-200 hover:border-slate-300 hover:text-slate-900 dark:bg-slate-900 dark:text-slate-300 dark:border-slate-700 dark:hover:border-slate-500 dark:hover:text-white'
+  }`;
+
+/* ------------------------------------------------------------------ */
+/* Small components                                                    */
+/* ------------------------------------------------------------------ */
+
+function Logo() {
+  return (
+    <div className="flex items-center gap-2.5 select-none">
+      <svg width="36" height="36" viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg" className="shrink-0">
+        <defs>
+          <radialGradient id="napchote-aura" cx="50%" cy="50%" r="50%">
+            <stop offset="0%" stopColor="#818CF8" stopOpacity="0.65" />
+            <stop offset="65%" stopColor="#6366F1" stopOpacity="0.2" />
+            <stop offset="100%" stopColor="#4F46E5" stopOpacity="0" />
+          </radialGradient>
+          <linearGradient id="bookmark-grad" x1="11" y1="7" x2="25" y2="29" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#6366F1" />
+            <stop offset="100%" stopColor="#A855F7" />
+          </linearGradient>
+        </defs>
+        <circle cx="18" cy="18" r="17" fill="url(#napchote-aura)" />
+        <circle cx="18" cy="18" r="13" stroke="#818CF8" strokeWidth="0.75" strokeDasharray="2 2" strokeOpacity="0.6" />
+        <path
+          d="M12 9.5C12 8.39543 12.8954 7.5 14 7.5H22C23.1046 7.5 24 8.39543 24 9.5V27.5L18 23.2L12 27.5V9.5Z"
+          fill="url(#bookmark-grad)"
+          stroke="#E0E7FF"
+          strokeWidth="1.2"
+          strokeLinejoin="round"
+        />
+        <path d="M18 12.5L19.1 15.4L22 16.5L19.1 17.6L18 20.5L16.9 17.6L14 16.5L16.9 15.4L18 12.5Z" fill="#FDE047" />
+        <circle cx="9.5" cy="12" r="1" fill="#A5B4FC" />
+        <circle cx="26.5" cy="21" r="1.2" fill="#C084FC" />
+        <circle cx="25.5" cy="10.5" r="0.8" fill="#FDE047" />
+      </svg>
+      <span className="text-xl font-extrabold tracking-tight bg-gradient-to-r from-indigo-500 via-purple-500 to-pink-500 bg-clip-text text-transparent">
+        Napchote
+      </span>
+    </div>
+  );
+}
+
 function Cover({ url, title, className = 'w-20 h-28' }) {
-  const [failed, setFailed] = useState(false);
-  useEffect(() => { setFailed(false); }, [url]);
-  if (!url || failed) {
-    const h = hashHue(title);
+  const [broken, setBroken] = useState(false);
+  useEffect(() => {
+    setBroken(false);
+  }, [url]);
+
+  if (!url || broken) {
+    const hue = hueFromString(title);
     return (
       <div
         className={`${className} rounded-lg shrink-0 flex items-center justify-center text-white text-2xl font-bold select-none`}
-        style={{ background: `linear-gradient(145deg, hsl(${h} 50% 52%), hsl(${(h + 45) % 360} 55% 32%))` }}
+        style={{ background: `linear-gradient(145deg, hsl(${hue} 50% 52%), hsl(${(hue + 45) % 360} 55% 32%))` }}
         aria-hidden="true"
       >
         {(title || '?').trim().charAt(0).toUpperCase() || '?'}
@@ -235,7 +412,8 @@ function Cover({ url, title, className = 'w-20 h-28' }) {
       src={url}
       alt=""
       loading="lazy"
-      onError={() => setFailed(true)}
+      referrerPolicy="no-referrer"
+      onError={() => setBroken(true)}
       className={`${className} rounded-lg shrink-0 object-cover bg-slate-200 dark:bg-slate-800`}
     />
   );
@@ -244,39 +422,69 @@ function Cover({ url, title, className = 'w-20 h-28' }) {
 function TagChip({ tag }) {
   if (!tag) return null;
   return (
-    <span className={`inline-flex items-center rounded px-1.5 py-0.5 text-[11px] font-medium whitespace-nowrap ${TAG_COLORS[tag.color] || TAG_COLORS.slate}`}>
+    <span
+      className={`inline-flex items-center rounded px-1.5 py-0.5 text-[11px] font-medium whitespace-nowrap ${
+        TAG_CHIP_COLORS[tag.color] || TAG_CHIP_COLORS.slate
+      }`}
+    >
       {tag.name}
     </span>
   );
 }
 
-function StatusPill({ status }) {
+function StatusBadge({ status }) {
   return (
-    <span className={`inline-flex items-center rounded px-1.5 py-0.5 text-[11px] font-semibold whitespace-nowrap ${STATUS_STYLES[status] || STATUS_STYLES['On Hold']}`}>
+    <span
+      className={`inline-flex items-center rounded px-1.5 py-0.5 text-[11px] font-semibold whitespace-nowrap ${
+        STATUS_COLORS[status] || STATUS_COLORS['On Hold']
+      }`}
+    >
       {status}
     </span>
   );
 }
 
+function Notice({ tone = 'info', children }) {
+  const tones = {
+    info: 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200',
+    ok: 'bg-emerald-50 text-emerald-800 dark:bg-emerald-500/10 dark:text-emerald-300',
+    error: 'bg-red-50 text-red-700 dark:bg-red-500/10 dark:text-red-300',
+  };
+  return <p className={`text-sm rounded-lg px-3 py-2 ${tones[tone]}`}>{children}</p>;
+}
+
 function Modal({ title, onClose, children, footer, wide = false }) {
   useEffect(() => {
-    const onKey = (e) => { if (e.key === 'Escape') onClose(); };
+    const onKey = (e) => {
+      if (e.key === 'Escape') onClose();
+    };
     window.addEventListener('keydown', onKey);
-    const prev = document.body.style.overflow;
+    const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
     return () => {
       window.removeEventListener('keydown', onKey);
-      document.body.style.overflow = prev;
+      document.body.style.overflow = prevOverflow;
     };
   }, [onClose]);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center sm:p-4" role="dialog" aria-modal="true" aria-label={title}>
+    <div
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center sm:p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label={title}
+    >
       <div className="absolute inset-0 bg-slate-950/50 backdrop-blur-[2px]" onClick={onClose} />
-      <div className={`relative w-full ${wide ? 'sm:max-w-2xl' : 'sm:max-w-lg'} max-h-[92vh] flex flex-col rounded-t-2xl sm:rounded-2xl bg-white dark:bg-slate-900 shadow-2xl border border-slate-200 dark:border-slate-800`}>
+      <div
+        className={`relative w-full ${
+          wide ? 'sm:max-w-2xl' : 'sm:max-w-md'
+        } max-h-[92vh] flex flex-col rounded-t-2xl sm:rounded-2xl bg-white dark:bg-slate-900 shadow-2xl border border-slate-200 dark:border-slate-800`}
+      >
         <div className="flex items-center justify-between gap-3 pl-5 pr-3 h-14 border-b border-slate-100 dark:border-slate-800 shrink-0">
           <h2 className="text-base font-semibold truncate">{title}</h2>
-          <button type="button" className={BTN_ICON} onClick={onClose} aria-label="Close"><X size={18} /></button>
+          <button type="button" className={btnIcon} onClick={onClose} aria-label="Close">
+            <X size={18} />
+          </button>
         </div>
         <div className="flex-1 overflow-y-auto px-5 py-5">{children}</div>
         {footer && (
@@ -289,27 +497,40 @@ function Modal({ title, onClose, children, footer, wide = false }) {
   );
 }
 
-/* ============================================================
-   Story card
-   ============================================================ */
+/* ------------------------------------------------------------------ */
+/* Story card                                                          */
+/* ------------------------------------------------------------------ */
+
 function StoryCard({ story, tagMap, onOpen, onPlusOne, onStart }) {
   const days = daysSince(story.lastReadAt || story.addedAt);
   const isPlan = story.status === 'Plan to Read';
-  const fresh = !isPlan ? newChaps(story) : 0;
-  const ageTone = isPlan || days === null
-    ? 'text-slate-400 dark:text-slate-500'
-    : days > 30 ? 'text-red-600 dark:text-red-400 font-medium'
-      : days > 14 ? 'text-amber-600 dark:text-amber-400 font-medium'
-        : 'text-slate-400 dark:text-slate-500';
-  const ageText = days === null ? 'Never read'
-    : `${isPlan && !story.lastReadAt ? 'Added' : 'Updated'} ${days === 0 ? 'today' : `${days}d ago`}`;
+  const fresh = isPlan ? 0 : newChapters(story);
+
+  const ageClass =
+    isPlan || days === null
+      ? 'text-slate-400 dark:text-slate-500'
+      : days > 30
+        ? 'text-red-600 dark:text-red-400 font-medium'
+        : days > 14
+          ? 'text-amber-600 dark:text-amber-400 font-medium'
+          : 'text-slate-400 dark:text-slate-500';
+
+  const ageLabel =
+    days === null
+      ? 'Never read'
+      : `${isPlan && !story.lastReadAt ? 'Added' : 'Updated'} ${days === 0 ? 'today' : `${days}d ago`}`;
 
   const open = () => onOpen(story);
-  const onKey = (e) => {
-    if (e.target !== e.currentTarget) return;
-    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); }
+  const onKeyDown = (e) => {
+    if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+      e.preventDefault();
+      open();
+    }
   };
-  const stop = (fn) => (e) => { e.stopPropagation(); fn(); };
+  const stop = (fn) => (e) => {
+    e.stopPropagation();
+    fn();
+  };
 
   return (
     <article
@@ -317,29 +538,38 @@ function StoryCard({ story, tagMap, onOpen, onPlusOne, onStart }) {
       tabIndex={0}
       aria-label={`Open details for ${story.title}`}
       onClick={open}
-      onKeyDown={onKey}
+      onKeyDown={onKeyDown}
       className="group cursor-pointer rounded-xl border border-slate-200 bg-white p-3 transition hover:border-slate-300 hover:shadow-sm focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 dark:border-slate-800 dark:bg-slate-900 dark:hover:border-slate-700"
     >
       <div className="flex gap-3">
         <Cover url={story.coverUrl} title={story.title} className="w-20 h-28" />
         <div className="flex-1 min-w-0 flex flex-col">
-          <h3 className="font-semibold leading-snug truncate" title={story.title}>{story.title}</h3>
+          <h3 className="font-semibold leading-snug truncate" title={story.title}>
+            {story.title}
+          </h3>
+
           <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
             <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">{story.category}</span>
             <span className="text-slate-300 dark:text-slate-600">·</span>
-            <StatusPill status={story.status} />
+            <StatusBadge status={story.status} />
             {fresh > 0 && (
               <span className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] font-semibold bg-rose-500 text-white">
                 <Bell size={10} /> {fmtChap(fresh)} new
               </span>
             )}
           </div>
+
           {story.tags.length > 0 && (
             <div className="mt-1.5 flex gap-1 overflow-hidden">
-              {story.tags.slice(0, 4).map((id) => <TagChip key={id} tag={tagMap[id]} />)}
-              {story.tags.length > 4 && <span className="text-[11px] text-slate-400 self-center">+{story.tags.length - 4}</span>}
+              {story.tags.slice(0, 4).map((id) => (
+                <TagChip key={id} tag={tagMap[id]} />
+              ))}
+              {story.tags.length > 4 && (
+                <span className="text-[11px] text-slate-400 self-center">+{story.tags.length - 4}</span>
+              )}
             </div>
           )}
+
           <div className="mt-auto pt-2 flex items-center justify-between gap-2">
             <div className="text-sm tabular-nums whitespace-nowrap">
               <span className="text-slate-500 dark:text-slate-400">Chap </span>
@@ -347,14 +577,18 @@ function StoryCard({ story, tagMap, onOpen, onPlusOne, onStart }) {
               <span className="text-slate-400"> / {story.latestChap ? fmtChap(story.latestChap) : '?'}</span>
             </div>
             {isPlan ? (
-              <button type="button" onClick={stop(() => onStart(story.id))} className={`${BTN} h-9 px-3 bg-indigo-600 text-white hover:bg-indigo-500`}>
+              <button
+                type="button"
+                onClick={stop(() => onStart(story.id))}
+                className={`${btnBase} h-9 px-3 bg-indigo-600 text-white hover:bg-indigo-500`}
+              >
                 <Play size={14} /> Start
               </button>
             ) : (
               <button
                 type="button"
                 onClick={stop(() => onPlusOne(story.id))}
-                className={`${BTN} h-9 min-w-[56px] px-3 bg-indigo-600 text-white hover:bg-indigo-500 active:scale-95 font-semibold`}
+                className={`${btnBase} h-9 min-w-[56px] px-3 bg-indigo-600 text-white hover:bg-indigo-500 active:scale-95 font-semibold`}
                 aria-label={`Mark chapter ${fmtChap(Math.floor(story.currentChap) + 1)} read`}
               >
                 <Plus size={15} /> 1
@@ -363,8 +597,9 @@ function StoryCard({ story, tagMap, onOpen, onPlusOne, onStart }) {
           </div>
         </div>
       </div>
+
       <div className="mt-3 pt-2.5 border-t border-slate-100 dark:border-slate-800 flex items-center gap-2 text-xs min-w-0">
-        <span className={`shrink-0 whitespace-nowrap ${ageTone}`}>{ageText}</span>
+        <span className={`shrink-0 whitespace-nowrap ${ageClass}`}>{ageLabel}</span>
         {story.recapNote && (
           <>
             <span className="text-slate-300 dark:text-slate-700 shrink-0">|</span>
@@ -376,124 +611,200 @@ function StoryCard({ story, tagMap, onOpen, onPlusOne, onStart }) {
   );
 }
 
-/* ============================================================
-   Detail / Edit / Add modal
-   ============================================================ */
+/* ------------------------------------------------------------------ */
+/* Add / edit story                                                    */
+/* ------------------------------------------------------------------ */
+
 function StoryModal({ story, defaultStatus, tags, onClose, onSave, onDelete }) {
   const isNew = !story;
-  const [form, setForm] = useState(() => (story
-    ? { ...story, currentChap: String(story.currentChap), latestChap: story.latestChap ? String(story.latestChap) : '' }
-    : {
-      title: '', coverUrl: '', category: 'Comic', status: defaultStatus || 'Reading',
-      currentChap: defaultStatus === 'Plan to Read' ? '0' : '1', latestChap: '', sourceUrl: '', tags: [], recapNote: '',
-    }));
-  const [error, setError] = useState('');
+  const [form, setForm] = useState(() =>
+    story
+      ? { ...story, currentChap: String(story.currentChap), latestChap: story.latestChap ? String(story.latestChap) : '' }
+      : {
+          title: '',
+          coverUrl: '',
+          category: 'Comic',
+          status: defaultStatus || 'Reading',
+          currentChap: defaultStatus === 'Plan to Read' ? '0' : '1',
+          latestChap: '',
+          sourceUrl: '',
+          tags: [],
+          recapNote: '',
+        },
+  );
+  const [titleError, setTitleError] = useState('');
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const [mdQuery, setMdQuery] = useState('');
-  const [mdResults, setMdResults] = useState([]);
-  const [mdState, setMdState] = useState({ loading: false, message: '' });
-  const [mdOpen, setMdOpen] = useState(isNew);
+  const [query, setQuery] = useState('');
+  const [results, setResults] = useState([]);
+  const [lookup, setLookup] = useState({ loading: false, message: '' });
+  const [quickOpen, setQuickOpen] = useState(isNew);
   const mounted = useRef(true);
-  useEffect(() => () => { mounted.current = false; }, []);
 
-  const set = (patch) => setForm((f) => ({ ...f, ...patch }));
-  const toggleTag = (id) => setForm((f) => ({ ...f, tags: f.tags.includes(id) ? f.tags.filter((t) => t !== id) : [...f.tags, id] }));
+  useEffect(
+    () => () => {
+      mounted.current = false;
+    },
+    [],
+  );
+
+  const patch = (p) => setForm((f) => ({ ...f, ...p }));
+  const toggleTag = (id) =>
+    setForm((f) => ({ ...f, tags: f.tags.includes(id) ? f.tags.filter((t) => t !== id) : [...f.tags, id] }));
 
   const runSearch = async () => {
-    const q = mdQuery.trim();
-    if (!q || mdState.loading) return;
-    setMdState({ loading: true, message: '' });
-    setMdResults([]);
+    const q = query.trim();
+    if (!q || lookup.loading) return;
+    setLookup({ loading: true, message: '' });
+    setResults([]);
     try {
-      const results = await searchMangaDex(q);
+      const found = await searchAniList(q);
       if (!mounted.current) return;
-      setMdResults(results);
-      setMdState({ loading: false, message: results.length ? '' : 'No results found. Fill in the fields manually.' });
-    } catch {
+      setResults(found);
+      setLookup({ loading: false, message: found.length ? '' : 'No matches on AniList. Fill in the fields manually.' });
+    } catch (err) {
       if (!mounted.current) return;
-      setMdState({ loading: false, message: 'Could not reach MangaDex right now. You can still fill in everything manually below.' });
+      const message =
+        err && err.message === 'RATE_LIMIT'
+          ? 'Too many searches in a short time. Wait a minute and try again — or fill in the fields manually.'
+          : 'Could not reach AniList right now. You can still fill in everything manually below.';
+      setLookup({ loading: false, message });
     }
   };
 
-  const pick = (m) => {
-    set({
-      title: m.title,
-      coverUrl: m.coverUrl,
-      category: 'Comic',
-      sourceUrl: `https://mangadex.org/title/${m.id}`,
-      ...(m.lastChapter ? { latestChap: String(m.lastChapter) } : {}),
+  const applyResult = (r) => {
+    const genres = new Set(r.genres.map((g) => g.toLowerCase()));
+    const matchedTags = tags.filter((t) => genres.has(t.name.toLowerCase())).map((t) => t.id);
+    setForm((f) => ({
+      ...f,
+      title: r.title,
+      coverUrl: r.coverUrl,
+      category: r.category,
+      sourceUrl: f.sourceUrl || r.siteUrl,
+      latestChap: r.chapters ? String(r.chapters) : f.latestChap,
+      tags: [...new Set([...f.tags, ...matchedTags])],
+    }));
+    setResults([]);
+    setLookup({
+      loading: false,
+      message: `Filled from AniList: ${r.title}.${
+        r.chapters ? '' : ' It has no chapter count for ongoing series — enter the latest chapter yourself.'
+      }`,
     });
-    setMdResults([]);
-    setMdState({ loading: false, message: `Filled from MangaDex: ${m.title}` });
-    setError('');
+    setTitleError('');
   };
 
   const submit = (e) => {
     e.preventDefault();
     const title = form.title.trim();
-    if (!title) { setError('Title is required.'); return; }
+    if (!title) {
+      setTitleError('Title is required.');
+      return;
+    }
     onSave({ ...form, title });
   };
 
-  const noteLabel = form.status === 'Plan to Read' ? 'Why I want to read / where I heard about it' : 'Plot recap so far';
+  const noteLabel =
+    form.status === 'Plan to Read' ? 'Why I want to read / where I heard about it' : 'Plot recap so far';
 
   return (
     <Modal
       title={isNew ? 'Add story' : 'Story details'}
       onClose={onClose}
       wide
-      footer={(
+      footer={
         <>
-          {!isNew && (confirmDelete ? (
-            <button type="button" className={`${BTN} h-10 px-3 bg-red-600 text-white hover:bg-red-500 mr-auto`} onClick={() => onDelete(story.id)}>
-              <Trash2 size={15} /> Confirm delete
-            </button>
-          ) : (
-            <button type="button" className={`${BTN_GHOST} mr-auto text-red-600 dark:text-red-400`} onClick={() => setConfirmDelete(true)}>
-              <Trash2 size={15} /> Delete
-            </button>
-          ))}
-          <button type="button" className={BTN_GHOST} onClick={onClose}>Cancel</button>
-          <button type="submit" form="story-form" className={BTN_PRIMARY}><Check size={15} /> {isNew ? 'Add story' : 'Save'}</button>
+          {!isNew &&
+            (confirmDelete ? (
+              <button
+                type="button"
+                className={`${btnBase} h-10 px-3 bg-red-600 text-white hover:bg-red-500 mr-auto`}
+                onClick={() => onDelete(story.id)}
+              >
+                <Trash2 size={15} /> Confirm delete
+              </button>
+            ) : (
+              <button
+                type="button"
+                className={`${btnGhost} mr-auto text-red-600 dark:text-red-400`}
+                onClick={() => setConfirmDelete(true)}
+              >
+                <Trash2 size={15} /> Delete
+              </button>
+            ))}
+          <button type="button" className={btnGhost} onClick={onClose}>
+            Cancel
+          </button>
+          <button type="submit" form="story-form" className={btnPrimary}>
+            <Check size={15} /> {isNew ? 'Add story' : 'Save'}
+          </button>
         </>
-      )}
+      }
     >
-      {/* Optional MangaDex quick fill */}
+      {/* Quick fill from AniList */}
       <div className="mb-5 rounded-xl border border-slate-200 dark:border-slate-800">
-        <button type="button" onClick={() => setMdOpen((o) => !o)} className="w-full flex items-center justify-between px-3.5 h-11 text-sm font-medium">
-          <span className="flex items-center gap-2"><Search size={15} className="text-slate-400" /> Quick fill from MangaDex <span className="text-xs font-normal text-slate-400">(optional)</span></span>
-          <ChevronDown size={16} className={`text-slate-400 transition-transform ${mdOpen ? 'rotate-180' : ''}`} />
+        <button
+          type="button"
+          onClick={() => setQuickOpen((v) => !v)}
+          className="w-full flex items-center justify-between px-3.5 h-11 text-sm font-medium"
+        >
+          <span className="flex items-center gap-2">
+            <Search size={15} className="text-slate-400" /> Quick fill from AniList{' '}
+            <span className="text-xs font-normal text-slate-400">(manga &amp; novels, optional)</span>
+          </span>
+          <ChevronDown size={16} className={`text-slate-400 transition-transform ${quickOpen ? 'rotate-180' : ''}`} />
         </button>
-        {mdOpen && (
+
+        {quickOpen && (
           <div className="px-3.5 pb-3.5">
             <div className="flex gap-2">
               <input
-                className={INPUT}
-                placeholder="Search a comic title"
-                value={mdQuery}
-                onChange={(e) => setMdQuery(e.target.value)}
-                onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); runSearch(); } }}
+                className={inputFull}
+                placeholder="Search a title, e.g. Solo Leveling"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    runSearch();
+                  }
+                }}
               />
-              <button type="button" className={`${BTN_SOFT} shrink-0`} onClick={runSearch} disabled={mdState.loading || !mdQuery.trim()}>
-                {mdState.loading ? <Loader2 size={15} className="animate-spin" /> : <Search size={15} />} Search
+              <button
+                type="button"
+                className={`${btnSecondary} shrink-0`}
+                onClick={runSearch}
+                disabled={lookup.loading || !query.trim()}
+              >
+                {lookup.loading ? <Loader2 size={15} className="animate-spin" /> : <Search size={15} />} Search
               </button>
             </div>
-            {mdState.message && <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">{mdState.message}</p>}
-            {mdResults.length > 0 && (
-              <ul className="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-60 overflow-y-auto">
-                {mdResults.map((m) => (
-                  <li key={m.id}>
-                    <button type="button" onClick={() => pick(m)} className="w-full text-left flex items-center gap-2.5 rounded-lg p-2 border border-slate-200 hover:border-indigo-400 dark:border-slate-700 dark:hover:border-indigo-500">
-                      <Cover url={m.coverUrl} title={m.title} className="w-9 h-12" />
+
+            {lookup.message && <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">{lookup.message}</p>}
+
+            {results.length > 0 && (
+              <ul className="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-64 overflow-y-auto">
+                {results.map((r) => (
+                  <li key={r.id}>
+                    <button
+                      type="button"
+                      onClick={() => applyResult(r)}
+                      className="w-full text-left flex items-center gap-2.5 rounded-lg p-2 border border-slate-200 hover:border-indigo-400 dark:border-slate-700 dark:hover:border-indigo-500"
+                    >
+                      <Cover url={r.coverUrl} title={r.title} className="w-9 h-12" />
                       <span className="min-w-0">
-                        <span className="block text-sm font-medium truncate">{m.title}</span>
-                        <span className="block text-[11px] text-slate-500">{m.year || 'Unknown year'}</span>
+                        <span className="block text-sm font-medium truncate">{r.title}</span>
+                        <span className="block text-[11px] text-slate-500 truncate">
+                          {[r.formatLabel, r.year, r.statusLabel, r.chapters ? `${r.chapters} ch` : '']
+                            .filter(Boolean)
+                            .join(' · ')}
+                        </span>
                       </span>
                     </button>
                   </li>
                 ))}
               </ul>
             )}
+            <p className="mt-2 text-[11px] text-slate-400">Data from AniList.co</p>
           </div>
         )}
       </div>
@@ -503,49 +814,124 @@ function StoryModal({ story, defaultStatus, tags, onClose, onSave, onDelete }) {
           <Cover url={form.coverUrl} title={form.title} className="w-20 h-28" />
           <div className="flex-1 min-w-0 space-y-3">
             <div>
-              <label className={LABEL} htmlFor="f-title">Title</label>
-              <input id="f-title" className={INPUT} value={form.title} placeholder="Story title"
-                onChange={(e) => { set({ title: e.target.value }); setError(''); }} />
-              {error && <p className="mt-1 text-xs text-red-600 dark:text-red-400">{error}</p>}
+              <label className={labelCls} htmlFor="f-title">
+                Title
+              </label>
+              <input
+                id="f-title"
+                className={inputFull}
+                value={form.title}
+                placeholder="Story title"
+                onChange={(e) => {
+                  patch({ title: e.target.value });
+                  setTitleError('');
+                }}
+              />
+              {titleError && <p className="mt-1 text-xs text-red-600 dark:text-red-400">{titleError}</p>}
             </div>
             <div>
-              <label className={LABEL} htmlFor="f-cover">Cover image URL</label>
-              <input id="f-cover" className={INPUT} value={form.coverUrl} placeholder="https://…" onChange={(e) => set({ coverUrl: e.target.value })} />
+              <label className={labelCls} htmlFor="f-cover">
+                Cover image URL
+              </label>
+              <input
+                id="f-cover"
+                className={inputFull}
+                value={form.coverUrl}
+                placeholder="https://…"
+                onChange={(e) => patch({ coverUrl: e.target.value })}
+              />
             </div>
           </div>
         </div>
 
         <div className="grid grid-cols-2 gap-3">
           <div>
-            <label className={LABEL} htmlFor="f-cat">Category</label>
-            <select id="f-cat" className={INPUT} value={form.category} onChange={(e) => set({ category: e.target.value })}>
-              {CATEGORIES.map((c) => <option key={c} value={c}>{c}</option>)}
+            <label className={labelCls} htmlFor="f-cat">
+              Category
+            </label>
+            <select
+              id="f-cat"
+              className={inputFull}
+              value={form.category}
+              onChange={(e) => patch({ category: e.target.value })}
+            >
+              {CATEGORIES.map((c) => (
+                <option key={c} value={c}>
+                  {c}
+                </option>
+              ))}
             </select>
           </div>
           <div>
-            <label className={LABEL} htmlFor="f-status">Status</label>
-            <select id="f-status" className={INPUT} value={form.status} onChange={(e) => set({ status: e.target.value })}>
-              {STATUSES.map((s) => <option key={s} value={s}>{s}</option>)}
+            <label className={labelCls} htmlFor="f-status">
+              Status
+            </label>
+            <select
+              id="f-status"
+              className={inputFull}
+              value={form.status}
+              onChange={(e) => patch({ status: e.target.value })}
+            >
+              {STATUSES.map((s) => (
+                <option key={s} value={s}>
+                  {s}
+                </option>
+              ))}
             </select>
           </div>
           <div>
-            <label className={LABEL} htmlFor="f-cur">Current chapter</label>
-            <input id="f-cur" type="number" min="0" step="any" inputMode="decimal" className={INPUT}
-              value={form.currentChap} onChange={(e) => set({ currentChap: e.target.value })} />
+            <label className={labelCls} htmlFor="f-cur">
+              Current chapter
+            </label>
+            <input
+              id="f-cur"
+              type="number"
+              min="0"
+              step="any"
+              inputMode="decimal"
+              className={inputFull}
+              value={form.currentChap}
+              onChange={(e) => patch({ currentChap: e.target.value })}
+            />
           </div>
           <div>
-            <label className={LABEL} htmlFor="f-lat">Latest released</label>
-            <input id="f-lat" type="number" min="0" step="any" inputMode="decimal" className={INPUT} placeholder="Optional"
-              value={form.latestChap} onChange={(e) => set({ latestChap: e.target.value })} />
+            <label className={labelCls} htmlFor="f-lat">
+              Latest released
+            </label>
+            <input
+              id="f-lat"
+              type="number"
+              min="0"
+              step="any"
+              inputMode="decimal"
+              className={inputFull}
+              placeholder="Optional"
+              value={form.latestChap}
+              onChange={(e) => patch({ latestChap: e.target.value })}
+            />
           </div>
         </div>
 
         <div>
-          <label className={LABEL} htmlFor="f-src">Source link</label>
+          <label className={labelCls} htmlFor="f-src">
+            Source link
+          </label>
           <div className="flex gap-2">
-            <input id="f-src" className={INPUT} value={form.sourceUrl} placeholder="Where you read it" onChange={(e) => set({ sourceUrl: e.target.value })} />
+            <input
+              id="f-src"
+              className={inputFull}
+              value={form.sourceUrl}
+              placeholder="Where you read it"
+              onChange={(e) => patch({ sourceUrl: e.target.value })}
+            />
             {/^https?:\/\//i.test(form.sourceUrl) && (
-              <a href={form.sourceUrl} target="_blank" rel="noopener noreferrer" className={`${BTN_SOFT} shrink-0`} aria-label="Open source link">
+              <a
+                href={form.sourceUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className={`${btnSecondary} shrink-0`}
+                aria-label="Open source link"
+              >
                 <ExternalLink size={15} />
               </a>
             )}
@@ -553,14 +939,16 @@ function StoryModal({ story, defaultStatus, tags, onClose, onSave, onDelete }) {
         </div>
 
         <div>
-          <span className={LABEL}>Tags</span>
+          <span className={labelCls}>Tags</span>
           <div className="flex flex-wrap gap-1.5">
-            {tags.length === 0 && <span className="text-xs text-slate-500">No tags yet — create some with “Tags” in the toolbar.</span>}
+            {tags.length === 0 && (
+              <span className="text-xs text-slate-500">No tags yet — create some with “Tags” in the toolbar.</span>
+            )}
             {tags.map((t) => {
               const on = form.tags.includes(t.id);
               return (
-                <button key={t.id} type="button" aria-pressed={on} onClick={() => toggleTag(t.id)} className={pillCls(on)}>
-                  {on ? <Check size={12} /> : <span className={`h-2 w-2 rounded-full ${TAG_DOTS[t.color]}`} />}
+                <button key={t.id} type="button" aria-pressed={on} onClick={() => toggleTag(t.id)} className={pill(on)}>
+                  {on ? <Check size={12} /> : <span className={`h-2 w-2 rounded-full ${TAG_DOT_COLORS[t.color]}`} />}
                   {t.name}
                 </button>
               );
@@ -569,10 +957,21 @@ function StoryModal({ story, defaultStatus, tags, onClose, onSave, onDelete }) {
         </div>
 
         <div>
-          <label className={LABEL} htmlFor="f-note">{noteLabel}</label>
-          <textarea id="f-note" rows={6} className={`${INPUT} h-auto py-2.5 leading-relaxed resize-y`} value={form.recapNote}
-            placeholder={form.status === 'Plan to Read' ? 'e.g. Recommended by a friend, praised for its art' : 'Where the story is, so you can jump back in'}
-            onChange={(e) => set({ recapNote: e.target.value })} />
+          <label className={labelCls} htmlFor="f-note">
+            {noteLabel}
+          </label>
+          <textarea
+            id="f-note"
+            rows={6}
+            className={`${inputFull} h-auto py-2.5 leading-relaxed resize-y`}
+            value={form.recapNote}
+            placeholder={
+              form.status === 'Plan to Read'
+                ? 'e.g. Recommended by a friend, praised for its art'
+                : 'Where the story is, so you can jump back in'
+            }
+            onChange={(e) => patch({ recapNote: e.target.value })}
+          />
         </div>
 
         {!isNew && (
@@ -586,50 +985,88 @@ function StoryModal({ story, defaultStatus, tags, onClose, onSave, onDelete }) {
   );
 }
 
-/* ============================================================
-   Tag manager
-   ============================================================ */
+/* ------------------------------------------------------------------ */
+/* Tag manager                                                         */
+/* ------------------------------------------------------------------ */
+
 function TagManager({ tags, usage, onClose, onAdd, onUpdate, onDelete }) {
-  const [name, setName] = useState('');
-  const [color, setColor] = useState('violet');
+  const [newName, setNewName] = useState('');
+  const [newColor, setNewColor] = useState('violet');
   const [error, setError] = useState('');
   const [editing, setEditing] = useState({ id: null, name: '' });
-  const [pendingDelete, setPendingDelete] = useState(null);
+  const [confirmId, setConfirmId] = useState(null);
 
-  const taken = (n, exceptId) => tags.some((t) => t.id !== exceptId && t.name.toLowerCase() === n.toLowerCase());
+  const nameTaken = (name, exceptId) =>
+    tags.some((t) => t.id !== exceptId && t.name.toLowerCase() === name.toLowerCase());
 
   const add = (e) => {
     e.preventDefault();
-    const n = name.trim();
-    if (!n) return;
-    if (taken(n)) { setError('That tag already exists.'); return; }
-    onAdd({ id: `t-${uid()}`, name: n, color });
-    setName('');
+    const name = newName.trim();
+    if (!name) return;
+    if (nameTaken(name)) {
+      setError('That tag already exists.');
+      return;
+    }
+    onAdd({ id: `t-${uid()}`, name, color: newColor });
+    setNewName('');
     setError('');
   };
-  const saveRename = (e) => {
+
+  const rename = (e) => {
     e.preventDefault();
-    const n = editing.name.trim();
-    if (!n) return;
-    if (taken(n, editing.id)) { setError('That tag already exists.'); return; }
-    onUpdate(editing.id, { name: n });
+    const name = editing.name.trim();
+    if (!name) return;
+    if (nameTaken(name, editing.id)) {
+      setError('That tag already exists.');
+      return;
+    }
+    onUpdate(editing.id, { name });
     setEditing({ id: null, name: '' });
     setError('');
   };
 
   return (
-    <Modal title="Manage tags" onClose={onClose} footer={<button type="button" className={BTN_PRIMARY} onClick={onClose}>Done</button>}>
+    <Modal
+      title="Manage tags"
+      onClose={onClose}
+      footer={
+        <button type="button" className={btnPrimary} onClick={onClose}>
+          Done
+        </button>
+      }
+    >
       <form onSubmit={add} className="mb-5">
-        <label className={LABEL} htmlFor="new-tag">New tag</label>
+        <label className={labelCls} htmlFor="new-tag">
+          New tag
+        </label>
         <div className="flex gap-2">
-          <input id="new-tag" className={INPUT} maxLength={24} placeholder="e.g. Isekai" value={name}
-            onChange={(e) => { setName(e.target.value); setError(''); }} />
-          <button type="submit" className={`${BTN_PRIMARY} shrink-0`} disabled={!name.trim()}><Plus size={15} /> Add</button>
+          <input
+            id="new-tag"
+            className={inputFull}
+            maxLength={24}
+            placeholder="e.g. Isekai"
+            value={newName}
+            onChange={(e) => {
+              setNewName(e.target.value);
+              setError('');
+            }}
+          />
+          <button type="submit" className={`${btnPrimary} shrink-0`} disabled={!newName.trim()}>
+            <Plus size={15} /> Add
+          </button>
         </div>
         <div className="flex flex-wrap gap-2 mt-3">
-          {Object.keys(TAG_DOTS).map((c) => (
-            <button key={c} type="button" onClick={() => setColor(c)} aria-label={`Colour ${c}`} aria-pressed={color === c}
-              className={`h-7 w-7 rounded-full ${TAG_DOTS[c]} ring-offset-2 ring-offset-white dark:ring-offset-slate-900 ${color === c ? 'ring-2 ring-slate-900 dark:ring-white' : ''}`} />
+          {Object.keys(TAG_DOT_COLORS).map((c) => (
+            <button
+              key={c}
+              type="button"
+              onClick={() => setNewColor(c)}
+              aria-label={`Colour ${c}`}
+              aria-pressed={newColor === c}
+              className={`h-7 w-7 rounded-full ${TAG_DOT_COLORS[c]} ring-offset-2 ring-offset-white dark:ring-offset-slate-900 ${
+                newColor === c ? 'ring-2 ring-slate-900 dark:ring-white' : ''
+              }`}
+            />
           ))}
         </div>
         {error && <p className="mt-2 text-xs text-red-600 dark:text-red-400">{error}</p>}
@@ -640,28 +1077,71 @@ function TagManager({ tags, usage, onClose, onAdd, onUpdate, onDelete }) {
         {tags.map((t) => (
           <li key={t.id} className="py-3">
             {editing.id === t.id ? (
-              <form onSubmit={saveRename} className="flex gap-2">
-                <input className={INPUT} maxLength={24} autoFocus value={editing.name} onChange={(e) => setEditing({ id: t.id, name: e.target.value })} />
-                <button type="submit" className={`${BTN_SOFT} shrink-0`} aria-label="Save name"><Check size={15} /></button>
-                <button type="button" className={`${BTN_GHOST} shrink-0`} onClick={() => setEditing({ id: null, name: '' })} aria-label="Cancel rename"><X size={15} /></button>
+              <form onSubmit={rename} className="flex gap-2">
+                <input
+                  className={inputFull}
+                  maxLength={24}
+                  autoFocus
+                  value={editing.name}
+                  onChange={(e) => setEditing({ id: t.id, name: e.target.value })}
+                />
+                <button type="submit" className={`${btnSecondary} shrink-0`} aria-label="Save name">
+                  <Check size={15} />
+                </button>
+                <button
+                  type="button"
+                  className={`${btnGhost} shrink-0`}
+                  onClick={() => setEditing({ id: null, name: '' })}
+                  aria-label="Cancel rename"
+                >
+                  <X size={15} />
+                </button>
               </form>
             ) : (
               <div className="flex items-center gap-2">
-                <button type="button" className="flex-1 min-w-0 flex items-center gap-2 text-left" onClick={() => setEditing({ id: t.id, name: t.name })} title="Rename">
-                  <span className={`h-2.5 w-2.5 rounded-full shrink-0 ${TAG_DOTS[t.color]}`} />
+                <button
+                  type="button"
+                  className="flex-1 min-w-0 flex items-center gap-2 text-left"
+                  onClick={() => setEditing({ id: t.id, name: t.name })}
+                  title="Rename"
+                >
+                  <span className={`h-2.5 w-2.5 rounded-full shrink-0 ${TAG_DOT_COLORS[t.color]}`} />
                   <span className="text-sm font-medium truncate">{t.name}</span>
                   <span className="text-xs text-slate-400 shrink-0">{usage[t.id] || 0}</span>
                 </button>
                 <div className="flex gap-1">
-                  {Object.keys(TAG_DOTS).map((c) => (
-                    <button key={c} type="button" onClick={() => onUpdate(t.id, { color: c })} aria-label={`Set ${t.name} to ${c}`}
-                      className={`hidden sm:block h-4 w-4 rounded-full ${TAG_DOTS[c]} ${t.color === c ? 'ring-2 ring-offset-1 ring-slate-900 dark:ring-white ring-offset-white dark:ring-offset-slate-900' : 'opacity-40 hover:opacity-100'}`} />
+                  {Object.keys(TAG_DOT_COLORS).map((c) => (
+                    <button
+                      key={c}
+                      type="button"
+                      onClick={() => onUpdate(t.id, { color: c })}
+                      aria-label={`Set ${t.name} to ${c}`}
+                      className={`hidden sm:block h-4 w-4 rounded-full ${TAG_DOT_COLORS[c]} ${
+                        t.color === c
+                          ? 'ring-2 ring-offset-1 ring-slate-900 dark:ring-white ring-offset-white dark:ring-offset-slate-900'
+                          : 'opacity-40 hover:opacity-100'
+                      }`}
+                    />
                   ))}
                 </div>
-                {pendingDelete === t.id ? (
-                  <button type="button" className={`${BTN} h-8 px-2.5 text-xs bg-red-600 text-white`} onClick={() => { onDelete(t.id); setPendingDelete(null); }}>Confirm</button>
+                {confirmId === t.id ? (
+                  <button
+                    type="button"
+                    className={`${btnBase} h-8 px-2.5 text-xs bg-red-600 text-white`}
+                    onClick={() => {
+                      onDelete(t.id);
+                      setConfirmId(null);
+                    }}
+                  >
+                    Confirm
+                  </button>
                 ) : (
-                  <button type="button" className={`${BTN} h-8 w-8 text-slate-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-500/10`} onClick={() => setPendingDelete(t.id)} aria-label={`Delete ${t.name}`}>
+                  <button
+                    type="button"
+                    className={`${btnBase} h-8 w-8 text-slate-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-500/10`}
+                    onClick={() => setConfirmId(t.id)}
+                    aria-label={`Delete ${t.name}`}
+                  >
                     <Trash2 size={15} />
                   </button>
                 )}
@@ -670,28 +1150,32 @@ function TagManager({ tags, usage, onClose, onAdd, onUpdate, onDelete }) {
           </li>
         ))}
       </ul>
-      <p className="mt-3 text-xs text-slate-400">Tap a tag name to rename it. Deleting a tag removes it from every story.</p>
+      <p className="mt-3 text-xs text-slate-400">
+        Tap a tag name to rename it. Deleting a tag removes it from every story.
+      </p>
     </Modal>
   );
 }
 
-/* ============================================================
-   Backup (export / import) — no network, no downloads needed
-   ============================================================ */
+/* ------------------------------------------------------------------ */
+/* Backup (export / import JSON)                                       */
+/* ------------------------------------------------------------------ */
+
 function BackupModal({ stories, tags, onClose, onImport }) {
-  const [text, setText] = useState('');
+  const [importText, setImportText] = useState('');
   const [mode, setMode] = useState('merge');
   const [message, setMessage] = useState('');
   const [copied, setCopied] = useState(false);
   const fileRef = useRef(null);
-  const exportText = useMemo(
-    () => JSON.stringify({ app: 'napchote', version: 1, exportedAt: nowISO(), stories, tags }, null, 2),
+
+  const exportJson = useMemo(
+    () => JSON.stringify({ app: 'napchote', version: 2, exportedAt: nowIso(), stories, tags }, null, 2),
     [stories, tags],
   );
 
   const copy = async () => {
     try {
-      await navigator.clipboard.writeText(exportText);
+      await navigator.clipboard.writeText(exportJson);
       setCopied(true);
       setTimeout(() => setCopied(false), 1800);
     } catch {
@@ -704,20 +1188,22 @@ function BackupModal({ stories, tags, onClose, onImport }) {
     e.target.value = '';
     if (!file) return;
     const reader = new FileReader();
-    reader.onload = () => setText(String(reader.result || ''));
+    reader.onload = () => setImportText(String(reader.result || ''));
     reader.onerror = () => setMessage('Could not read that file.');
     reader.readAsText(file);
   };
 
-  const doImport = () => {
+  const runImport = () => {
     try {
-      const parsed = JSON.parse(text);
+      const parsed = JSON.parse(importText);
       const list = Array.isArray(parsed) ? parsed : parsed && parsed.stories;
       if (!Array.isArray(list)) throw new Error('No "stories" list found in this JSON.');
-      const tagList = parsed && Array.isArray(parsed.tags) ? parsed.tags : [];
-      const count = onImport(list, tagList, mode);
-      setMessage(`Imported ${count} ${count === 1 ? 'story' : 'stories'} (${mode === 'merge' ? 'merged' : 'replaced'}).`);
-      setText('');
+      const importedTags = parsed && Array.isArray(parsed.tags) ? parsed.tags : [];
+      const count = onImport(list, importedTags, mode);
+      setMessage(
+        `Imported ${count} ${count === 1 ? 'story' : 'stories'} (${mode === 'merge' ? 'merged' : 'replaced'}).`,
+      );
+      setImportText('');
     } catch (err) {
       setMessage(`Import failed: ${err && err.message ? err.message : 'invalid JSON'}`);
     }
@@ -728,35 +1214,419 @@ function BackupModal({ stories, tags, onClose, onImport }) {
       <section>
         <div className="flex items-center justify-between gap-2 mb-2">
           <h3 className="text-sm font-semibold">Export</h3>
-          <button type="button" className={BTN_SOFT} onClick={copy}>{copied ? <Check size={15} /> : <Copy size={15} />}{copied ? 'Copied' : 'Copy JSON'}</button>
+          <button type="button" className={btnSecondary} onClick={copy}>
+            {copied ? <Check size={15} /> : <Copy size={15} />}
+            {copied ? 'Copied' : 'Copy JSON'}
+          </button>
         </div>
-        <textarea readOnly rows={6} value={exportText} onFocus={(e) => e.target.select()} className={`${INPUT} h-auto py-2 font-mono text-xs`} />
+        <textarea
+          readOnly
+          rows={6}
+          value={exportJson}
+          onFocus={(e) => e.target.select()}
+          className={`${inputFull} h-auto py-2 font-mono text-xs`}
+        />
       </section>
+
       <section className="mt-6">
         <div className="flex items-center justify-between gap-2 mb-2">
           <h3 className="text-sm font-semibold">Import</h3>
           <input ref={fileRef} type="file" accept="application/json,.json" className="hidden" onChange={onFile} />
-          <button type="button" className={BTN_SOFT} onClick={() => fileRef.current && fileRef.current.click()}><Upload size={15} /> Choose file</button>
+          <button type="button" className={btnSecondary} onClick={() => fileRef.current && fileRef.current.click()}>
+            <Upload size={15} /> Choose file
+          </button>
         </div>
-        <textarea rows={5} value={text} onChange={(e) => setText(e.target.value)} placeholder="…or paste exported JSON here" className={`${INPUT} h-auto py-2 font-mono text-xs`} />
+        <textarea
+          rows={5}
+          value={importText}
+          onChange={(e) => setImportText(e.target.value)}
+          placeholder="…or paste exported JSON here"
+          className={`${inputFull} h-auto py-2 font-mono text-xs`}
+        />
         <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
           <div className="flex gap-1.5">
-            <button type="button" className={pillCls(mode === 'merge')} onClick={() => setMode('merge')}>Merge with current</button>
-            <button type="button" className={pillCls(mode === 'replace')} onClick={() => setMode('replace')}>Replace everything</button>
+            <button type="button" className={pill(mode === 'merge')} onClick={() => setMode('merge')}>
+              Merge with current
+            </button>
+            <button type="button" className={pill(mode === 'replace')} onClick={() => setMode('replace')}>
+              Replace everything
+            </button>
           </div>
-          <button type="button" className={mode === 'replace' ? `${BTN} h-10 px-3.5 bg-red-600 text-white hover:bg-red-500` : BTN_PRIMARY} disabled={!text.trim()} onClick={doImport}>
+          <button
+            type="button"
+            className={mode === 'replace' ? `${btnBase} h-10 px-3.5 bg-red-600 text-white hover:bg-red-500` : btnPrimary}
+            disabled={!importText.trim()}
+            onClick={runImport}
+          >
             <Upload size={15} /> Import
           </button>
         </div>
       </section>
-      {message && <p className="mt-4 text-sm rounded-lg bg-slate-100 dark:bg-slate-800 px-3 py-2">{message}</p>}
+
+      {message && (
+        <div className="mt-4">
+          <Notice>{message}</Notice>
+        </div>
+      )}
     </Modal>
   );
 }
 
-/* ============================================================
-   Error boundary — a render error never leaves a blank screen
-   ============================================================ */
+/* ------------------------------------------------------------------ */
+/* Account (Supabase auth + cloud sync)                                */
+/* ------------------------------------------------------------------ */
+
+const friendlyAuthError = (err) => {
+  const m = (err && err.message) || '';
+  if (/invalid login credentials/i.test(m)) return 'Wrong email or password.';
+  if (/email not confirmed/i.test(m)) return 'Please confirm your email first — check your inbox for the link.';
+  if (/already registered|already exists/i.test(m)) return 'An account with this email already exists. Sign in instead.';
+  if (/rate limit|too many/i.test(m)) return 'Too many attempts. Please wait a minute and try again.';
+  if (/failed to fetch|network/i.test(m)) return 'Could not reach the account server. Check your connection and try again.';
+  return m || 'Something went wrong. Please try again.';
+};
+
+function AccountModal({ user, initialView, cloud, onClose, onSyncNow, onSignOut }) {
+  const [view, setView] = useState(initialView || (user ? 'account' : 'signin'));
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState(null);
+  const mounted = useRef(true);
+
+  useEffect(
+    () => () => {
+      mounted.current = false;
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (user && (view === 'signin' || view === 'signup')) setView('account');
+  }, [user, view]);
+
+  const go = (v) => {
+    setView(v);
+    setNotice(null);
+    setPassword('');
+  };
+
+  const run = async (fn) => {
+    setBusy(true);
+    setNotice(null);
+    try {
+      await fn();
+    } catch (err) {
+      if (mounted.current) setNotice({ tone: 'error', text: friendlyAuthError(err) });
+    } finally {
+      if (mounted.current) setBusy(false);
+    }
+  };
+
+  const validate = (needPassword = true) => {
+    if (!isValidEmail(email)) {
+      setNotice({ tone: 'error', text: 'Enter a valid email address.' });
+      return false;
+    }
+    if (needPassword && password.length < 6) {
+      setNotice({ tone: 'error', text: 'Password must be at least 6 characters.' });
+      return false;
+    }
+    return true;
+  };
+
+  const redirectUrl = () => window.location.origin + window.location.pathname;
+
+  const signIn = (e) => {
+    e.preventDefault();
+    if (!validate()) return;
+    run(async () => {
+      const { error } = await supabase.auth.signInWithPassword({ email: email.trim(), password });
+      if (error) throw error;
+    });
+  };
+
+  const signUp = (e) => {
+    e.preventDefault();
+    if (!validate()) return;
+    run(async () => {
+      const { data, error } = await supabase.auth.signUp({
+        email: email.trim(),
+        password,
+        options: { emailRedirectTo: redirectUrl() },
+      });
+      if (error) throw error;
+      if (!data.session && mounted.current) {
+        setNotice({
+          tone: 'ok',
+          text: 'Account created! Check your email and click the confirmation link, then sign in here.',
+        });
+        setView('signin');
+        setPassword('');
+      }
+    });
+  };
+
+  const sendReset = (e) => {
+    e.preventDefault();
+    if (!validate(false)) return;
+    run(async () => {
+      const { error } = await supabase.auth.resetPasswordForEmail(email.trim(), { redirectTo: redirectUrl() });
+      if (error) throw error;
+      if (mounted.current) setNotice({ tone: 'ok', text: 'If that email has an account, a reset link is on its way.' });
+    });
+  };
+
+  const updatePassword = (e) => {
+    e.preventDefault();
+    if (password.length < 6) {
+      setNotice({ tone: 'error', text: 'Password must be at least 6 characters.' });
+      return;
+    }
+    run(async () => {
+      const { error } = await supabase.auth.updateUser({ password });
+      if (error) throw error;
+      if (mounted.current) {
+        setNotice({ tone: 'ok', text: 'Password updated. You are signed in.' });
+        setView('account');
+        setPassword('');
+      }
+    });
+  };
+
+  if (!supabase) {
+    return (
+      <Modal
+        title="Account"
+        onClose={onClose}
+        footer={
+          <button type="button" className={btnPrimary} onClick={onClose}>
+            OK
+          </button>
+        }
+      >
+        <div className="flex flex-col items-center text-center">
+          <div className="h-12 w-12 rounded-full bg-slate-100 dark:bg-slate-800 flex items-center justify-center mb-3">
+            <CloudOff size={22} className="text-slate-500" />
+          </div>
+          <p className="font-semibold">Accounts aren’t switched on here yet</p>
+          <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
+            Your shelf is saved in this browser and stays after you close the tab. Use Backup to move it to another
+            device.
+          </p>
+          <p className="mt-3 text-xs text-slate-400">
+            Site owner: add your free Supabase keys (see README) to enable sign up and cloud sync.
+          </p>
+        </div>
+      </Modal>
+    );
+  }
+
+  const emailField = (
+    <div>
+      <label className={labelCls} htmlFor="acc-email">
+        Email
+      </label>
+      <div className="relative">
+        <Mail size={15} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+        <input
+          id="acc-email"
+          type="email"
+          autoComplete="email"
+          className={`${inputFull} pl-9`}
+          value={email}
+          onChange={(e) => {
+            setEmail(e.target.value);
+            setNotice(null);
+          }}
+          placeholder="you@example.com"
+        />
+      </div>
+    </div>
+  );
+
+  const passwordField = (autoComplete, label = 'Password') => (
+    <div>
+      <label className={labelCls} htmlFor="acc-pass">
+        {label}
+      </label>
+      <div className="relative">
+        <Lock size={15} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+        <input
+          id="acc-pass"
+          type="password"
+          autoComplete={autoComplete}
+          className={`${inputFull} pl-9`}
+          value={password}
+          onChange={(e) => {
+            setPassword(e.target.value);
+            setNotice(null);
+          }}
+          placeholder="At least 6 characters"
+        />
+      </div>
+    </div>
+  );
+
+  if (view === 'account' && user) {
+    const syncing = cloud.status === 'loading' || cloud.status === 'saving';
+    const statusText =
+      {
+        loading: 'Loading your shelf…',
+        saving: 'Saving…',
+        ready: cloud.at ? `All changes saved · ${fmtClock(cloud.at)}` : 'All changes saved',
+        error: cloud.message || 'Sync problem',
+        off: 'Not syncing',
+      }[cloud.status] || '';
+
+    return (
+      <Modal title="Account" onClose={onClose}>
+        <div className="flex items-center gap-3">
+          <div className="h-11 w-11 rounded-full bg-gradient-to-br from-indigo-500 to-purple-500 text-white flex items-center justify-center text-lg font-bold">
+            {(user.email || '?').charAt(0).toUpperCase()}
+          </div>
+          <div className="min-w-0">
+            <p className="text-sm font-semibold truncate">{user.email}</p>
+            <p
+              className={`text-xs flex items-center gap-1 ${
+                cloud.status === 'error' ? 'text-red-600 dark:text-red-400' : 'text-slate-500 dark:text-slate-400'
+              }`}
+            >
+              {cloud.status === 'error' ? <CloudOff size={12} /> : <Cloud size={12} />} {statusText}
+            </p>
+          </div>
+        </div>
+
+        <p className="mt-4 text-sm text-slate-500 dark:text-slate-400">
+          Your shelf syncs to your account automatically. Sign in with the same email on any device to see it.
+        </p>
+
+        {notice && (
+          <div className="mt-4">
+            <Notice tone={notice.tone}>{notice.text}</Notice>
+          </div>
+        )}
+
+        <div className="mt-5 flex flex-wrap gap-2">
+          <button type="button" className={btnSecondary} onClick={onSyncNow} disabled={syncing}>
+            <RefreshCw size={15} className={syncing ? 'animate-spin' : ''} /> Sync now
+          </button>
+          <button
+            type="button"
+            className={`${btnGhost} text-red-600 dark:text-red-400`}
+            disabled={busy}
+            onClick={() =>
+              run(async () => {
+                await onSignOut();
+                if (mounted.current) onClose();
+              })
+            }
+          >
+            <LogOut size={15} /> Sign out
+          </button>
+        </div>
+        <p className="mt-3 text-xs text-slate-400">
+          Signing out removes the shelf from this browser. It stays safe in your account.
+        </p>
+      </Modal>
+    );
+  }
+
+  if (view === 'reset') {
+    return (
+      <Modal title="Set a new password" onClose={onClose}>
+        <form noValidate onSubmit={updatePassword} className="space-y-4">
+          {passwordField('new-password', 'New password')}
+          {notice && <Notice tone={notice.tone}>{notice.text}</Notice>}
+          <button type="submit" className={`${btnPrimary} w-full`} disabled={busy}>
+            {busy ? <Loader2 size={15} className="animate-spin" /> : <KeyRound size={15} />} Update password
+          </button>
+        </form>
+      </Modal>
+    );
+  }
+
+  if (view === 'forgot') {
+    return (
+      <Modal title="Reset password" onClose={onClose}>
+        <form noValidate onSubmit={sendReset} className="space-y-4">
+          <p className="text-sm text-slate-500 dark:text-slate-400">
+            Enter your email and we’ll send you a link to set a new password.
+          </p>
+          {emailField}
+          {notice && <Notice tone={notice.tone}>{notice.text}</Notice>}
+          <button type="submit" className={`${btnPrimary} w-full`} disabled={busy}>
+            {busy ? <Loader2 size={15} className="animate-spin" /> : <Mail size={15} />} Send reset link
+          </button>
+          <button
+            type="button"
+            className="w-full text-sm text-indigo-600 dark:text-indigo-400 hover:underline"
+            onClick={() => go('signin')}
+          >
+            Back to sign in
+          </button>
+        </form>
+      </Modal>
+    );
+  }
+
+  const isSignUp = view === 'signup';
+
+  return (
+    <Modal title={isSignUp ? 'Create your account' : 'Sign in'} onClose={onClose}>
+      <div className="grid grid-cols-2 gap-1 rounded-lg bg-slate-100 dark:bg-slate-800 p-1 mb-5">
+        <button
+          type="button"
+          onClick={() => go('signin')}
+          className={`h-9 rounded-md text-sm font-medium ${
+            isSignUp ? 'text-slate-500' : 'bg-white dark:bg-slate-900 shadow-sm'
+          }`}
+        >
+          Sign in
+        </button>
+        <button
+          type="button"
+          onClick={() => go('signup')}
+          className={`h-9 rounded-md text-sm font-medium ${
+            isSignUp ? 'bg-white dark:bg-slate-900 shadow-sm' : 'text-slate-500'
+          }`}
+        >
+          Sign up
+        </button>
+      </div>
+
+      <form noValidate onSubmit={isSignUp ? signUp : signIn} className="space-y-4">
+        {emailField}
+        {passwordField(isSignUp ? 'new-password' : 'current-password')}
+        {notice && <Notice tone={notice.tone}>{notice.text}</Notice>}
+        <button type="submit" className={`${btnPrimary} w-full`} disabled={busy}>
+          {busy ? <Loader2 size={15} className="animate-spin" /> : <LogIn size={15} />}{' '}
+          {isSignUp ? 'Create account' : 'Sign in'}
+        </button>
+        {!isSignUp && (
+          <button
+            type="button"
+            className="w-full text-sm text-indigo-600 dark:text-indigo-400 hover:underline"
+            onClick={() => go('forgot')}
+          >
+            Forgot password?
+          </button>
+        )}
+      </form>
+
+      <p className="mt-5 text-xs text-slate-400 text-center">
+        {isSignUp
+          ? 'Stories already in this browser will be added to your new account.'
+          : 'Signing in syncs your shelf across all your devices.'}
+      </p>
+    </Modal>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Error boundary                                                      */
+/* ------------------------------------------------------------------ */
+
 class ErrorBoundary extends React.Component {
   constructor(props) {
     super(props);
@@ -776,13 +1646,23 @@ class ErrorBoundary extends React.Component {
           <h1 className="mt-3 text-lg font-semibold">Something went wrong</h1>
           <p className="mt-1 text-sm text-slate-500">Your saved data is untouched. Try reloading the view.</p>
           <div className="mt-4 flex justify-center gap-2">
-            <button type="button" className={BTN_PRIMARY} onClick={() => this.setState({ error: null })}>Try again</button>
+            <button type="button" className={btnPrimary} onClick={() => this.setState({ error: null })}>
+              Try again
+            </button>
             <button
               type="button"
-              className={BTN_SOFT}
-              onClick={() => { try { window.localStorage.removeItem(STORAGE_KEY); } catch { /* ignore */ } this.setState({ error: null }); window.location.reload(); }}
+              className={btnSecondary}
+              onClick={() => {
+                try {
+                  window.localStorage.removeItem(STORAGE_KEY);
+                } catch {
+                  /* ignore */
+                }
+                this.setState({ error: null });
+                window.location.reload();
+              }}
             >
-              Reset data
+              Reset this browser
             </button>
           </div>
         </div>
@@ -791,78 +1671,221 @@ class ErrorBoundary extends React.Component {
   }
 }
 
-/* ============================================================
-   Main app
-   ============================================================ */
-function loadInitial() {
-  const saved = readStore();
-  if (saved && Array.isArray(saved.stories)) {
-    const tags = Array.isArray(saved.tags) ? saved.tags.filter((t) => t && t.id && t.name).map(normalizeTag) : DEFAULT_TAGS;
-    return {
-      stories: saved.stories.filter(Boolean).map(normalizeStory),
-      tags,
-      dark: typeof saved.dark === 'boolean' ? saved.dark : true,
-    };
-  }
-  let dark = true;
-  try { dark = window.matchMedia('(prefers-color-scheme: dark)').matches; } catch { /* keep dark */ }
-  return { stories: makeSeed(), tags: DEFAULT_TAGS, dark };
-}
+/* ------------------------------------------------------------------ */
+/* Main app                                                            */
+/* ------------------------------------------------------------------ */
 
-function Tracker() {
-  const [initial] = useState(loadInitial);
+function Napchote() {
+  const [initial] = useState(loadInitialState);
   const [stories, setStories] = useState(initial.stories);
   const [tags, setTags] = useState(initial.tags);
   const [dark, setDark] = useState(initial.dark);
+  const [owner, setOwner] = useState(initial.owner);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('All');
   const [selectedStatus, setSelectedStatus] = useState('All');
   const [selectedTags, setSelectedTags] = useState([]);
   const [sortBy, setSortBy] = useState('recent');
-  const [filtersOpen, setFiltersOpen] = useState(false);
+  const [showFilters, setShowFilters] = useState(false);
 
-  const [editor, setEditor] = useState(null); // { story: Story|null, defaultStatus }
+  const [editing, setEditing] = useState(null); // { story, defaultStatus } | null
   const [showTags, setShowTags] = useState(false);
   const [showBackup, setShowBackup] = useState(false);
+  const [accountModal, setAccountModal] = useState(null); // { view } | null
   const [toast, setToast] = useState(null);
 
-  useEffect(() => { writeStore({ stories, tags, dark }); }, [stories, tags, dark]);
+  const [user, setUser] = useState(null);
+  const [cloud, setCloud] = useState({ status: 'off', message: '', at: null });
+  const userId = user ? user.id : null;
+
+  const cloudLoaded = useRef(false);
+  const latest = useRef({ stories, tags, owner });
+  latest.current = { stories, tags, owner };
+
+  const showToast = useCallback((msg) => setToast({ msg, key: Date.now() }), []);
+
+  // Persist locally.
   useEffect(() => {
-    // Mirror the theme on <html> so the page background and native controls match.
+    writeStorage({ stories, tags, dark, owner });
+  }, [stories, tags, dark, owner]);
+
+  // Theme.
+  useEffect(() => {
     const root = document.documentElement;
     root.classList.toggle('dark', dark);
     root.style.colorScheme = dark ? 'dark' : 'light';
   }, [dark]);
+
+  // Auto-hide toast.
   useEffect(() => {
-    if (!toast) return undefined;
+    if (!toast) return;
     const t = setTimeout(() => setToast(null), 3000);
     return () => clearTimeout(t);
   }, [toast]);
 
+  // Auth session.
+  useEffect(() => {
+    if (!supabase) return;
+    let active = true;
+    supabase.auth
+      .getSession()
+      .then(({ data }) => {
+        if (active) setUser((data && data.session && data.session.user) || null);
+      })
+      .catch(() => {});
+    const { data: sub } = supabase.auth.onAuthStateChange((event, session) => {
+      if (!active) return;
+      setUser((session && session.user) || null);
+      if (event === 'PASSWORD_RECOVERY') setAccountModal({ view: 'reset' });
+    });
+    return () => {
+      active = false;
+      if (sub && sub.subscription) sub.subscription.unsubscribe();
+    };
+  }, []);
+
+  const saveCloud = useCallback(async (uidArg, storiesArg, tagsArg) => {
+    if (!supabase || !uidArg) return false;
+    try {
+      const { error } = await supabase
+        .from(CLOUD_TABLE)
+        .upsert(
+          { user_id: uidArg, data: { version: 2, stories: storiesArg, tags: tagsArg }, updated_at: nowIso() },
+          { onConflict: 'user_id' },
+        );
+      if (error) throw error;
+      setCloud({ status: 'ready', message: '', at: nowIso() });
+      return true;
+    } catch (err) {
+      setCloud({
+        status: 'error',
+        message: `Couldn’t save to your account (${
+          (err && err.message) || 'network error'
+        }). Changes are kept in this browser.`,
+        at: null,
+      });
+      return false;
+    }
+  }, []);
+
+  const loadCloud = useCallback(
+    async (uidArg) => {
+      cloudLoaded.current = false;
+      setCloud({ status: 'loading', message: '', at: null });
+      try {
+        const { data, error } = await supabase.from(CLOUD_TABLE).select('data').eq('user_id', uidArg).maybeSingle();
+        if (error) throw error;
+
+        const local = latest.current;
+        const hasRemote = !!(data && data.data && Array.isArray(data.data.stories));
+        const remoteStories = hasRemote ? normalizeStories(data.data.stories) : [];
+        const remoteTags = hasRemote ? normalizeTags(data.data.tags) : [];
+
+        let nextStories;
+        let nextTags;
+        if (!hasRemote) {
+          // First sign-in: upload what is in this browser.
+          nextStories = local.stories;
+          nextTags = local.tags;
+        } else if (local.owner === uidArg) {
+          // This browser already belongs to this account — the cloud copy wins.
+          nextStories = remoteStories;
+          nextTags = remoteTags.length ? remoteTags : local.tags;
+        } else {
+          // Local data from a guest session — merge it in.
+          nextStories = mergeById(remoteStories, local.stories);
+          nextTags = mergeById(remoteTags, local.tags, () => 0);
+        }
+
+        cloudLoaded.current = true;
+        setStories(nextStories);
+        setTags(nextTags);
+        setOwner(uidArg);
+        await saveCloud(uidArg, nextStories, nextTags);
+        return true;
+      } catch (err) {
+        setCloud({
+          status: 'error',
+          message: `Couldn’t load your account (${(err && err.message) || 'network error'}).`,
+          at: null,
+        });
+        return false;
+      }
+    },
+    [saveCloud],
+  );
+
+  // Load from the cloud whenever the signed-in user changes.
+  useEffect(() => {
+    if (!supabase || !userId) {
+      cloudLoaded.current = false;
+      setCloud({ status: 'off', message: '', at: null });
+      return;
+    }
+    let cancelled = false;
+    const t = setTimeout(() => {
+      if (!cancelled) loadCloud(userId);
+    }, 0);
+    return () => {
+      cancelled = true;
+      clearTimeout(t);
+    };
+  }, [userId, loadCloud]);
+
+  // Debounced auto-save to the cloud.
+  useEffect(() => {
+    if (!supabase || !userId || !cloudLoaded.current) return;
+    setCloud((c) => (c.status === 'saving' ? c : { ...c, status: 'saving' }));
+    const t = setTimeout(() => {
+      saveCloud(userId, stories, tags);
+    }, 900);
+    return () => clearTimeout(t);
+  }, [stories, tags, userId, saveCloud]);
+
+  const syncNow = useCallback(() => {
+    if (!userId) return;
+    if (cloudLoaded.current) saveCloud(userId, latest.current.stories, latest.current.tags);
+    else loadCloud(userId);
+  }, [userId, saveCloud, loadCloud]);
+
+  const signOut = useCallback(async () => {
+    if (!supabase) return;
+    if (userId && cloudLoaded.current) await saveCloud(userId, latest.current.stories, latest.current.tags);
+    cloudLoaded.current = false;
+    const { error } = await supabase.auth.signOut();
+    if (error) throw error;
+    setUser(null);
+    setStories([]);
+    setTags(DEFAULT_TAGS);
+    setOwner(null);
+    showToast('Signed out. Your shelf is safe in your account.');
+  }, [userId, saveCloud, showToast]);
+
   const tagMap = useMemo(() => Object.fromEntries(tags.map((t) => [t.id, t])), [tags]);
+
   const tagUsage = useMemo(() => {
-    const usage = {};
-    stories.forEach((s) => s.tags.forEach((id) => { usage[id] = (usage[id] || 0) + 1; }));
-    return usage;
+    const u = {};
+    stories.forEach((s) => s.tags.forEach((t) => (u[t] = (u[t] || 0) + 1)));
+    return u;
   }, [stories]);
+
   const statusCounts = useMemo(() => {
     const c = { All: stories.length };
-    STATUSES.forEach((s) => { c[s] = 0; });
-    stories.forEach((s) => { c[s.status] = (c[s.status] || 0) + 1; });
+    STATUSES.forEach((s) => (c[s] = 0));
+    stories.forEach((s) => (c[s.status] = (c[s.status] || 0) + 1));
     return c;
   }, [stories]);
 
   const visible = useMemo(
-    () => filterStories(stories, { searchQuery, selectedCategory, selectedStatus, selectedTags, sortBy }),
+    () => filterAndSort(stories, { searchQuery, selectedCategory, selectedStatus, selectedTags, sortBy }),
     [stories, searchQuery, selectedCategory, selectedStatus, selectedTags, sortBy],
   );
 
-  const extraFilterCount = (selectedCategory !== 'All' ? 1 : 0) + selectedTags.length;
-  const anyFilter = searchQuery.trim() !== '' || selectedCategory !== 'All' || selectedStatus !== 'All' || selectedTags.length > 0;
-  const freshCount = stories.filter((s) => s.status !== 'Plan to Read' && newChaps(s) > 0).length;
-
-  const notify = useCallback((msg) => setToast({ msg, key: Date.now() }), []);
+  const activeFilterCount = (selectedCategory !== 'All' ? 1 : 0) + selectedTags.length;
+  const hasAnyFilter =
+    searchQuery.trim() !== '' || selectedCategory !== 'All' || selectedStatus !== 'All' || selectedTags.length > 0;
+  const withNewChapters = stories.filter((s) => s.status !== 'Plan to Read' && newChapters(s) > 0).length;
 
   const resetFilters = useCallback(() => {
     setSearchQuery('');
@@ -872,120 +1895,158 @@ function Tracker() {
   }, []);
 
   const toggleFilterTag = useCallback((id) => {
-    setSelectedTags((prev) => (prev.includes(id) ? prev.filter((t) => t !== id) : [...prev, id]));
+    setSelectedTags((cur) => (cur.includes(id) ? cur.filter((t) => t !== id) : [...cur, id]));
   }, []);
 
-  /* ---- story actions ---- */
   const plusOne = useCallback((id) => {
-    setStories((list) => list.map((s) => {
-      if (s.id !== id) return s;
-      const next = Math.floor(s.currentChap) + 1;
-      return { ...s, currentChap: next, latestChap: Math.max(s.latestChap, next), lastReadAt: nowISO() };
-    }));
+    setStories((list) =>
+      list.map((s) => {
+        if (s.id !== id) return s;
+        const next = Math.floor(s.currentChap) + 1;
+        const ts = nowIso();
+        return { ...s, currentChap: next, latestChap: Math.max(s.latestChap, next), lastReadAt: ts, updatedAt: ts };
+      }),
+    );
   }, []);
 
-  const startReading = useCallback((id) => {
-    setStories((list) => list.map((s) => (s.id === id ? { ...s, status: 'Reading', currentChap: 1, latestChap: Math.max(s.latestChap, 1), lastReadAt: nowISO() } : s)));
-    notify('Moved to Reading at chapter 1.');
-  }, [notify]);
+  const startReading = useCallback(
+    (id) => {
+      const ts = nowIso();
+      setStories((list) =>
+        list.map((s) =>
+          s.id === id
+            ? { ...s, status: 'Reading', currentChap: 1, latestChap: Math.max(s.latestChap, 1), lastReadAt: ts, updatedAt: ts }
+            : s,
+        ),
+      );
+      showToast('Moved to Reading at chapter 1.');
+    },
+    [showToast],
+  );
 
-  const saveStory = useCallback((form) => {
-    const existing = editor && editor.story;
-    const cur = toNum(form.currentChap);
-    const base = { ...form, currentChap: cur, latestChap: Math.max(toNum(form.latestChap), cur) };
-    if (existing) {
-      setStories((list) => list.map((s) => {
-        if (s.id !== existing.id) return s;
-        const progressed = cur !== s.currentChap;
-        const started = s.status === 'Plan to Read' && base.status !== 'Plan to Read';
-        return normalizeStory({ ...s, ...base, id: s.id, addedAt: s.addedAt, lastReadAt: progressed || started ? nowISO() : s.lastReadAt });
-      }));
-      notify('Saved.');
-    } else {
-      const created = normalizeStory({ ...base, id: uid(), addedAt: nowISO(), lastReadAt: base.status === 'Plan to Read' ? null : nowISO() });
-      setStories((list) => [created, ...list]);
-      notify(`Added “${created.title}”.`);
-    }
-    setEditor(null);
-  }, [editor, notify]);
+  const saveStory = useCallback(
+    (form) => {
+      const existing = editing && editing.story;
+      const cur = toChapter(form.currentChap);
+      const ts = nowIso();
+      const data = { ...form, currentChap: cur, latestChap: Math.max(toChapter(form.latestChap), cur), updatedAt: ts };
 
-  const deleteStory = useCallback((id) => {
-    setStories((list) => list.filter((s) => s.id !== id));
-    setEditor(null);
-    notify('Story deleted.');
-  }, [notify]);
+      if (existing) {
+        setStories((list) =>
+          list.map((s) => {
+            if (s.id !== existing.id) return s;
+            const chapterChanged = cur !== s.currentChap;
+            const startedReading = s.status === 'Plan to Read' && data.status !== 'Plan to Read';
+            return normalizeStory({
+              ...s,
+              ...data,
+              id: s.id,
+              addedAt: s.addedAt,
+              lastReadAt: chapterChanged || startedReading ? ts : s.lastReadAt,
+            });
+          }),
+        );
+        showToast('Saved.');
+      } else {
+        const created = normalizeStory({
+          ...data,
+          id: uid(),
+          addedAt: ts,
+          lastReadAt: data.status === 'Plan to Read' ? null : ts,
+        });
+        setStories((list) => [created, ...list]);
+        showToast(`Added “${created.title}”.`);
+      }
+      setEditing(null);
+    },
+    [editing, showToast],
+  );
 
-  /* ---- tag actions ---- */
-  const addTag = useCallback((tag) => setTags((list) => [...list, normalizeTag(tag)]), []);
-  const updateTag = useCallback((id, patch) => setTags((list) => list.map((t) => (t.id === id ? normalizeTag({ ...t, ...patch }) : t))), []);
+  const deleteStory = useCallback(
+    (id) => {
+      setStories((list) => list.filter((s) => s.id !== id));
+      setEditing(null);
+      showToast('Story deleted.');
+    },
+    [showToast],
+  );
+
+  const addTag = useCallback((t) => setTags((list) => [...list, normalizeTag(t)]), []);
+  const updateTag = useCallback(
+    (id, p) => setTags((list) => list.map((t) => (t.id === id ? normalizeTag({ ...t, ...p }) : t))),
+    [],
+  );
   const deleteTag = useCallback((id) => {
+    const ts = nowIso();
     setTags((list) => list.filter((t) => t.id !== id));
-    setStories((list) => list.map((s) => (s.tags.includes(id) ? { ...s, tags: s.tags.filter((t) => t !== id) } : s)));
+    setStories((list) =>
+      list.map((s) => (s.tags.includes(id) ? { ...s, tags: s.tags.filter((t) => t !== id), updatedAt: ts } : s)),
+    );
     setSelectedTags((list) => list.filter((t) => t !== id));
   }, []);
 
-  /* ---- import ---- */
-  const importData = useCallback((rawStories, rawTags, mode) => {
-    const cleanStories = rawStories.filter((s) => s && typeof s === 'object').map(normalizeStory);
-    const cleanTags = rawTags.filter((t) => t && t.id && t.name).map(normalizeTag);
-    if (mode === 'replace') {
-      setStories(cleanStories);
-      if (cleanTags.length) setTags(cleanTags);
-    } else {
-      setStories((list) => {
-        const ids = new Set(list.map((s) => s.id));
-        return [...list, ...cleanStories.map((s) => (ids.has(s.id) ? { ...s, id: uid() } : s))];
-      });
-      setTags((list) => {
-        const ids = new Set(list.map((t) => t.id));
-        return [...list, ...cleanTags.filter((t) => !ids.has(t.id))];
-      });
-    }
-    resetFilters();
-    return cleanStories.length;
-  }, [resetFilters]);
+  const importData = useCallback(
+    (rawStories, rawTags, mode) => {
+      const incoming = normalizeStories(rawStories);
+      const incomingTags = normalizeTags(rawTags);
+      if (mode === 'replace') {
+        setStories(incoming);
+        if (incomingTags.length) setTags(incomingTags);
+      } else {
+        setStories((list) => {
+          const ids = new Set(list.map((s) => s.id));
+          return [...list, ...incoming.map((s) => (ids.has(s.id) ? { ...s, id: uid() } : s))];
+        });
+        setTags((list) => {
+          const ids = new Set(list.map((t) => t.id));
+          return [...list, ...incomingTags.filter((t) => !ids.has(t.id))];
+        });
+      }
+      resetFilters();
+      return incoming.length;
+    },
+    [resetFilters],
+  );
 
-  const openAdd = () => setEditor({ story: null, defaultStatus: selectedStatus !== 'All' ? selectedStatus : 'Reading' });
-  const closeEditor = useCallback(() => setEditor(null), []);
+  const openAdd = () =>
+    setEditing({ story: null, defaultStatus: selectedStatus !== 'All' ? selectedStatus : 'Reading' });
+  const closeEditor = useCallback(() => setEditing(null), []);
   const closeTags = useCallback(() => setShowTags(false), []);
   const closeBackup = useCallback(() => setShowBackup(false), []);
+  const closeAccount = useCallback(() => setAccountModal(null), []);
+
+  const syncBadge =
+    supabase && userId ? (
+      <span
+        className={`inline-flex items-center gap-1 ${
+          cloud.status === 'error' ? 'text-red-600 dark:text-red-400' : 'text-slate-400'
+        }`}
+      >
+        {cloud.status === 'error' ? (
+          <CloudOff size={12} />
+        ) : cloud.status === 'loading' || cloud.status === 'saving' ? (
+          <Loader2 size={12} className="animate-spin" />
+        ) : (
+          <Cloud size={12} />
+        )}
+        {cloud.status === 'error'
+          ? 'Sync error'
+          : cloud.status === 'loading'
+            ? 'Loading'
+            : cloud.status === 'saving'
+              ? 'Saving'
+              : 'Synced'}
+      </span>
+    ) : null;
 
   return (
     <div className={dark ? 'dark' : ''}>
       <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100 transition-colors duration-200">
-        {/* ---------- Header ---------- */}
+        {/* Header */}
         <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/90 backdrop-blur dark:border-slate-800 dark:bg-slate-950/90">
-          <div className="mx-auto max-w-5xl px-4 py-3 flex flex-wrap items-center gap-x-3 gap-y-2.5">
+          <div className="mx-auto max-w-5xl px-4 py-3 flex flex-wrap items-center gap-x-2 sm:gap-x-3 gap-y-2.5">
             <div className="mr-auto sm:mr-0">
-              <div className="flex items-center gap-2.5 select-none">
-                <svg width="36" height="36" viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg" className="shrink-0">
-                  <defs>
-                    <radialGradient id="napchote-aura" cx="50%" cy="50%" r="50%">
-                      <stop offset="0%" stopColor="#818CF8" stopOpacity="0.65" />
-                      <stop offset="65%" stopColor="#6366F1" stopOpacity="0.2" />
-                      <stop offset="100%" stopColor="#4F46E5" stopOpacity="0" />
-                    </radialGradient>
-                    <linearGradient id="bookmark-grad" x1="11" y1="7" x2="25" y2="29" gradientUnits="userSpaceOnUse">
-                      <stop offset="0%" stopColor="#6366F1" />
-                      <stop offset="100%" stopColor="#A855F7" />
-                    </linearGradient>
-                  </defs>
-                  {/* Outer Aura Glow */}
-                  <circle cx="18" cy="18" r="17" fill="url(#napchote-aura)" />
-                  <circle cx="18" cy="18" r="13" stroke="#818CF8" strokeWidth="0.75" strokeDasharray="2 2" strokeOpacity="0.6" />
-                  {/* Bookmark Ribbon */}
-                  <path d="M12 9.5C12 8.39543 12.8954 7.5 14 7.5H22C23.1046 7.5 24 8.39543 24 9.5V27.5L18 23.2L12 27.5V9.5Z" fill="url(#bookmark-grad)" stroke="#E0E7FF" strokeWidth="1.2" strokeLinejoin="round" />
-                  {/* Inner Spark / Aura Core */}
-                  <path d="M18 12.5L19.1 15.4L22 16.5L19.1 17.6L18 20.5L16.9 17.6L14 16.5L16.9 15.4L18 12.5Z" fill="#FDE047" />
-                  {/* Floating Aura Particles */}
-                  <circle cx="9.5" cy="12" r="1" fill="#A5B4FC" />
-                  <circle cx="26.5" cy="21" r="1.2" fill="#C084FC" />
-                  <circle cx="25.5" cy="10.5" r="0.8" fill="#FDE047" />
-                </svg>
-                <span className="text-xl font-extrabold tracking-tight bg-gradient-to-r from-indigo-500 via-purple-500 to-pink-500 bg-clip-text text-transparent">
-                  Napchote
-                </span>
-              </div>
+              <Logo />
             </div>
 
             <div className="relative order-last w-full sm:order-none sm:w-auto sm:flex-1">
@@ -996,74 +2057,147 @@ function Tracker() {
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="Search titles and notes…"
                 aria-label="Search stories"
-                className={`${INPUT} pl-9 pr-9 bg-slate-100 border-transparent dark:bg-slate-900 dark:border-slate-800`}
+                className={`${inputFull} pl-9 pr-9 bg-slate-100 border-transparent dark:bg-slate-900 dark:border-slate-800`}
               />
               {searchQuery && (
-                <button type="button" onClick={() => setSearchQuery('')} aria-label="Clear search"
-                  className="absolute right-1.5 top-1/2 -translate-y-1/2 h-7 w-7 rounded-md flex items-center justify-center text-slate-400 hover:text-slate-700 hover:bg-slate-200 dark:hover:bg-slate-800 dark:hover:text-slate-200">
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  aria-label="Clear search"
+                  className="absolute right-1.5 top-1/2 -translate-y-1/2 h-7 w-7 rounded-md flex items-center justify-center text-slate-400 hover:text-slate-700 hover:bg-slate-200 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                >
                   <X size={15} />
                 </button>
               )}
             </div>
 
-            <button type="button" className={BTN_ICON} onClick={() => setDark((d) => !d)} aria-label={dark ? 'Switch to light mode' : 'Switch to dark mode'}>
+            <button
+              type="button"
+              className={btnIcon}
+              onClick={() => setDark((v) => !v)}
+              aria-label={dark ? 'Switch to light mode' : 'Switch to dark mode'}
+            >
               {dark ? <Sun size={18} /> : <Moon size={18} />}
             </button>
-            <button type="button" className={BTN_PRIMARY} onClick={openAdd}>
-              <Plus size={16} /> <span>Add Story</span>
+
+            {user ? (
+              <button
+                type="button"
+                onClick={() => setAccountModal({ view: 'account' })}
+                aria-label="Account"
+                className="relative h-10 w-10 rounded-full flex items-center justify-center hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <span className="h-8 w-8 rounded-full bg-gradient-to-br from-indigo-500 to-purple-500 text-white flex items-center justify-center text-sm font-bold">
+                  {(user.email || '?').charAt(0).toUpperCase()}
+                </span>
+                {cloud.status === 'error' && (
+                  <span className="absolute top-1 right-1 h-2.5 w-2.5 rounded-full bg-red-500 ring-2 ring-white dark:ring-slate-950" />
+                )}
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setAccountModal({ view: 'signin' })}
+                className={`${btnGhost} px-2.5`}
+                aria-label="Sign in"
+              >
+                <LogIn size={17} /> <span className="hidden sm:inline">Sign in</span>
+              </button>
+            )}
+
+            <button type="button" className={btnPrimary} onClick={openAdd}>
+              <Plus size={16} /> <span className="hidden sm:inline">Add Story</span>
+              <span className="sm:hidden">Add</span>
             </button>
           </div>
 
-          {/* ---------- Filter pill bar ---------- */}
+          {/* Status tabs + filters */}
           <div className="mx-auto max-w-5xl px-4 pb-3">
             <div className="flex items-center gap-2">
               <div className="flex-1 min-w-0 flex gap-1.5 overflow-x-auto pb-0.5 [scrollbar-width:none]">
                 {['All', ...STATUSES].map((s) => (
-                  <button key={s} type="button" className={pillCls(selectedStatus === s)} onClick={() => setSelectedStatus(s)} aria-pressed={selectedStatus === s}>
+                  <button
+                    key={s}
+                    type="button"
+                    className={pill(selectedStatus === s)}
+                    onClick={() => setSelectedStatus(s)}
+                    aria-pressed={selectedStatus === s}
+                  >
                     {s}
-                    <span className={`tabular-nums ${selectedStatus === s ? 'opacity-70' : 'text-slate-400'}`}>{statusCounts[s] || 0}</span>
+                    <span className={`tabular-nums ${selectedStatus === s ? 'opacity-70' : 'text-slate-400'}`}>
+                      {statusCounts[s] || 0}
+                    </span>
                   </button>
                 ))}
               </div>
-              <button type="button" onClick={() => setFiltersOpen((o) => !o)} aria-expanded={filtersOpen}
-                className={`${pillCls(filtersOpen || extraFilterCount > 0)} shrink-0`}>
+              <button
+                type="button"
+                onClick={() => setShowFilters((v) => !v)}
+                aria-expanded={showFilters}
+                className={`${pill(showFilters || activeFilterCount > 0)} shrink-0`}
+              >
                 <SlidersHorizontal size={13} />
                 <span>Filters</span>
-                {extraFilterCount > 0 && <span className="tabular-nums">{extraFilterCount}</span>}
+                {activeFilterCount > 0 && <span className="tabular-nums">{activeFilterCount}</span>}
               </button>
             </div>
 
-            {filtersOpen && (
+            {showFilters && (
               <div className="mt-3 space-y-3">
                 <div className="flex items-center gap-2 overflow-x-auto pb-0.5 [scrollbar-width:none]">
                   <span className="text-xs text-slate-400 shrink-0 w-16">Category</span>
                   {['All', ...CATEGORIES].map((c) => (
-                    <button key={c} type="button" className={pillCls(selectedCategory === c)} onClick={() => setSelectedCategory(c)} aria-pressed={selectedCategory === c}>{c}</button>
+                    <button
+                      key={c}
+                      type="button"
+                      className={pill(selectedCategory === c)}
+                      onClick={() => setSelectedCategory(c)}
+                      aria-pressed={selectedCategory === c}
+                    >
+                      {c}
+                    </button>
                   ))}
                 </div>
+
                 <div className="flex items-center gap-2 overflow-x-auto pb-0.5 [scrollbar-width:none]">
                   <span className="text-xs text-slate-400 shrink-0 w-16">Tags</span>
                   {tags.length === 0 && <span className="text-xs text-slate-400">None yet</span>}
                   {tags.map((t) => {
                     const on = selectedTags.includes(t.id);
                     return (
-                      <button key={t.id} type="button" className={pillCls(on)} onClick={() => toggleFilterTag(t.id)} aria-pressed={on}>
-                        {on ? <Check size={12} /> : <span className={`h-2 w-2 rounded-full ${TAG_DOTS[t.color]}`} />}
+                      <button
+                        key={t.id}
+                        type="button"
+                        className={pill(on)}
+                        onClick={() => toggleFilterTag(t.id)}
+                        aria-pressed={on}
+                      >
+                        {on ? <Check size={12} /> : <span className={`h-2 w-2 rounded-full ${TAG_DOT_COLORS[t.color]}`} />}
                         {t.name}
                       </button>
                     );
                   })}
                 </div>
+
                 <div className="flex items-center gap-2">
                   <span className="text-xs text-slate-400 shrink-0 w-16">Sort</span>
-                  <select value={sortBy} onChange={(e) => setSortBy(e.target.value)} aria-label="Sort stories" className={`${FIELD} h-8 text-xs sm:text-xs w-auto py-0`}>
+                  <select
+                    value={sortBy}
+                    onChange={(e) => setSortBy(e.target.value)}
+                    aria-label="Sort stories"
+                    className={`${inputBase} h-8 text-xs sm:text-xs w-auto py-0`}
+                  >
                     <option value="recent">Recently updated</option>
                     <option value="neglected">Longest neglected</option>
                     <option value="newchaps">Most new chapters</option>
                     <option value="title">Title A–Z</option>
                   </select>
-                  {anyFilter && (
-                    <button type="button" onClick={resetFilters} className="ml-auto inline-flex items-center gap-1 text-xs font-medium text-indigo-600 hover:underline dark:text-indigo-400">
+                  {hasAnyFilter && (
+                    <button
+                      type="button"
+                      onClick={resetFilters}
+                      className="ml-auto inline-flex items-center gap-1 text-xs font-medium text-indigo-600 hover:underline dark:text-indigo-400"
+                    >
                       <RotateCcw size={12} /> Reset filters
                     </button>
                   )}
@@ -1073,64 +2207,109 @@ function Tracker() {
           </div>
         </header>
 
-        {/* ---------- Content ---------- */}
+        {/* Main */}
         <main className="mx-auto max-w-5xl px-4 py-5 pb-24">
           <div className="mb-3 flex items-center justify-between gap-2">
-            <p className="text-sm text-slate-500 dark:text-slate-400">
-              {visible.length} of {stories.length} {stories.length === 1 ? 'story' : 'stories'}
-              {freshCount > 0 && <span className="text-rose-600 dark:text-rose-400"> · {freshCount} with new chapters</span>}
+            <p className="text-sm text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-2">
+              <span>
+                {visible.length} of {stories.length} {stories.length === 1 ? 'story' : 'stories'}
+              </span>
+              {withNewChapters > 0 && (
+                <span className="text-rose-600 dark:text-rose-400">· {withNewChapters} with new chapters</span>
+              )}
+              {syncBadge && <span className="text-xs">· {syncBadge}</span>}
             </p>
             <div className="flex items-center gap-1">
-              <button type="button" className={`${BTN_GHOST} h-8 px-2.5 text-xs`} onClick={() => setShowTags(true)}><Tag size={14} /> Tags</button>
-              <button type="button" className={`${BTN_GHOST} h-8 px-2.5 text-xs`} onClick={() => setShowBackup(true)}><Database size={14} /> Backup</button>
+              <button type="button" className={`${btnGhost} h-8 px-2.5 text-xs`} onClick={() => setShowTags(true)}>
+                <Tags size={14} /> Tags
+              </button>
+              <button type="button" className={`${btnGhost} h-8 px-2.5 text-xs`} onClick={() => setShowBackup(true)}>
+                <Database size={14} /> Backup
+              </button>
             </div>
           </div>
 
           {visible.length > 0 ? (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               {visible.map((s) => (
-                <StoryCard key={s.id} story={s} tagMap={tagMap} onOpen={(st) => setEditor({ story: st })} onPlusOne={plusOne} onStart={startReading} />
+                <StoryCard
+                  key={s.id}
+                  story={s}
+                  tagMap={tagMap}
+                  onOpen={(story) => setEditing({ story })}
+                  onPlusOne={plusOne}
+                  onStart={startReading}
+                />
               ))}
             </div>
-          ) : (
-            <div className="flex flex-col items-center text-center rounded-xl border border-dashed border-slate-300 dark:border-slate-700 py-16 px-6">
-              <div className="h-11 w-11 rounded-full bg-slate-100 dark:bg-slate-800 flex items-center justify-center mb-3">
-                {stories.length === 0 ? <BookOpen size={20} className="text-slate-500" /> : <Search size={20} className="text-slate-500" />}
+          ) : stories.length === 0 ? (
+            <div className="flex flex-col items-center text-center rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 py-16 px-6">
+              <div className="h-12 w-12 rounded-full bg-indigo-50 dark:bg-indigo-500/10 flex items-center justify-center mb-3">
+                <BookOpen size={22} className="text-indigo-500" />
               </div>
-              {stories.length === 0 ? (
-                <>
-                  <p className="font-semibold">Your shelf is empty</p>
-                  <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">Add the first story you are reading or want to read.</p>
-                  <button type="button" className={`${BTN_PRIMARY} mt-4`} onClick={openAdd}><Plus size={15} /> Add Story</button>
-                </>
+              {userId && cloud.status === 'loading' ? (
+                <p className="font-semibold inline-flex items-center gap-2">
+                  <Loader2 size={16} className="animate-spin" /> Loading your shelf…
+                </p>
               ) : (
                 <>
-                  <p className="font-semibold">No stories match</p>
-                  <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">Nothing fits the current search and filters.</p>
-                  <button type="button" className={`${BTN_PRIMARY} mt-4`} onClick={resetFilters}><RotateCcw size={15} /> Reset Filters</button>
+                  <p className="text-lg font-semibold">Your shelf is empty</p>
+                  <p className="mt-1 max-w-sm text-sm text-slate-500 dark:text-slate-400">
+                    Add the comics and novels you’re reading, waiting on, or planning to read. Quick fill finds covers
+                    and details for you.
+                  </p>
+                  <div className="mt-5 flex flex-wrap justify-center gap-2">
+                    <button type="button" className={btnPrimary} onClick={openAdd}>
+                      <Plus size={15} /> Add your first story
+                    </button>
+                    {supabase && !userId && (
+                      <button type="button" className={btnSecondary} onClick={() => setAccountModal({ view: 'signin' })}>
+                        <LogIn size={15} /> Sign in to load your shelf
+                      </button>
+                    )}
+                  </div>
                 </>
+              )}
+            </div>
+          ) : (
+            <div className="flex flex-col items-center text-center rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 py-16 px-6">
+              <div className="h-11 w-11 rounded-full bg-slate-100 dark:bg-slate-800 flex items-center justify-center mb-3">
+                <Search size={20} className="text-slate-500" />
+              </div>
+              <p className="font-semibold">No stories match</p>
+              <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
+                Nothing fits the current search and filters.
+              </p>
+              {hasAnyFilter && (
+                <button type="button" className={`${btnPrimary} mt-4`} onClick={resetFilters}>
+                  <RotateCcw size={15} /> Reset Filters
+                </button>
               )}
             </div>
           )}
         </main>
 
-        {/* ---------- Toast ---------- */}
+        {/* Toast */}
         {toast && (
-          <div key={toast.key} className="fixed bottom-5 left-1/2 -translate-x-1/2 z-40 w-[calc(100%-2rem)] max-w-sm">
+          <div
+            key={toast.key}
+            className="fixed bottom-5 left-1/2 -translate-x-1/2 z-40 w-[calc(100%-2rem)] max-w-sm"
+          >
             <div className="flex items-center gap-2 rounded-xl bg-slate-900 px-4 py-3 text-sm text-white shadow-lg dark:bg-white dark:text-slate-900">
               <Check size={16} className="shrink-0" />
               <span className="flex-1">{toast.msg}</span>
-              <button type="button" onClick={() => setToast(null)} aria-label="Dismiss" className="opacity-60 hover:opacity-100"><X size={15} /></button>
+              <button type="button" onClick={() => setToast(null)} aria-label="Dismiss" className="opacity-60 hover:opacity-100">
+                <X size={15} />
+              </button>
             </div>
           </div>
         )}
 
-        {/* ---------- Modals ---------- */}
-        {editor && (
+        {editing && (
           <StoryModal
-            key={editor.story ? editor.story.id : 'new'}
-            story={editor.story}
-            defaultStatus={editor.defaultStatus}
+            key={editing.story ? editing.story.id : 'new'}
+            story={editing.story}
+            defaultStatus={editing.defaultStatus}
             tags={tags}
             onClose={closeEditor}
             onSave={saveStory}
@@ -1138,10 +2317,26 @@ function Tracker() {
           />
         )}
         {showTags && (
-          <TagManager tags={tags} usage={tagUsage} onClose={closeTags} onAdd={addTag} onUpdate={updateTag} onDelete={deleteTag} />
+          <TagManager
+            tags={tags}
+            usage={tagUsage}
+            onClose={closeTags}
+            onAdd={addTag}
+            onUpdate={updateTag}
+            onDelete={deleteTag}
+          />
         )}
-        {showBackup && (
-          <BackupModal stories={stories} tags={tags} onClose={closeBackup} onImport={importData} />
+        {showBackup && <BackupModal stories={stories} tags={tags} onClose={closeBackup} onImport={importData} />}
+        {accountModal && (
+          <AccountModal
+            key={accountModal.view}
+            user={user}
+            initialView={accountModal.view}
+            cloud={cloud}
+            onClose={closeAccount}
+            onSyncNow={syncNow}
+            onSignOut={signOut}
+          />
         )}
       </div>
     </div>
@@ -1151,7 +2346,7 @@ function Tracker() {
 export default function App() {
   return (
     <ErrorBoundary>
-      <Tracker />
+      <Napchote />
     </ErrorBoundary>
   );
 }
