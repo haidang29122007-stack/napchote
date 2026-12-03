@@ -165,12 +165,22 @@ const fmtClock = (v) => {
   return t ? new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
 };
 
+// Only plain http(s) links are stored — blocks javascript: URLs and bulky data: images.
+const safeUrl = (v) => {
+  const s = String(v || '').trim();
+  return /^https?:\/\//i.test(s) && s.length <= 2048 ? s : '';
+};
+
+const TOMBSTONE_TTL_MS = 90 * DAY_MS;
+const SNAPSHOT_KEY = 'napchote_snapshots';
+const MAX_SNAPSHOTS = 3;
+
 const normalizeStory = (s = {}) => {
   const addedAt = s.addedAt || s.lastReadAt || nowIso();
   return {
     id: s.id ? String(s.id) : uid(),
-    title: String(s.title || 'Untitled').trim() || 'Untitled',
-    coverUrl: String(s.coverUrl || ''),
+    title: String(s.title || 'Untitled').trim().slice(0, 300) || 'Untitled',
+    coverUrl: safeUrl(s.coverUrl),
     category: CATEGORIES.includes(s.category) ? s.category : 'Other',
     status: STATUSES.includes(s.status) ? s.status : 'Plan to Read',
     currentChap: toChapter(s.currentChap),
@@ -178,17 +188,22 @@ const normalizeStory = (s = {}) => {
     lastReadAt: s.lastReadAt || null,
     addedAt,
     updatedAt: s.updatedAt || s.lastReadAt || addedAt,
-    sourceUrl: String(s.sourceUrl || ''),
+    sourceUrl: safeUrl(s.sourceUrl),
     tags: Array.isArray(s.tags) ? [...new Set(s.tags.map(String))] : [],
     recapNote: String(s.recapNote || ''),
+    deletedAt: s.deletedAt || null,
   };
 };
 
 const normalizeTag = (t) => ({
   id: String(t.id),
-  name: String(t.name).trim(),
+  name: String(t.name).trim().slice(0, 40),
   color: TAG_DOT_COLORS[t.color] ? t.color : 'slate',
+  updatedAt: t.updatedAt || null,
+  deletedAt: t.deletedAt || null,
 });
+
+const isLive = (x) => !x.deletedAt;
 
 const normalizeStories = (list) =>
   Array.isArray(list) ? list.filter((s) => s && typeof s === 'object').map(normalizeStory) : [];
@@ -206,6 +221,27 @@ const mergeById = (a, b, score = (x) => toTime(x.updatedAt)) => {
   return [...map.values()];
 };
 
+// Soft-deleted records are kept for a while so deletions sync to other devices.
+const pruneTombstones = (list) => {
+  const cutoff = Date.now() - TOMBSTONE_TTL_MS;
+  return list.filter((x) => !x.deletedAt || toTime(x.deletedAt) > cutoff);
+};
+
+// Per-record merge: newest updatedAt wins for stories and tags.
+const mergeStories = (a, b) => pruneTombstones(mergeById(a, b));
+const mergeTags = (a, b) => pruneTombstones(mergeById(a, b, (t) => toTime(t.updatedAt)));
+
+const shelfSignature = (stories, tags) =>
+  stories
+    .map((s) => `${s.id}:${s.updatedAt}:${s.deletedAt || ''}`)
+    .sort()
+    .join('|') +
+  '#' +
+  tags
+    .map((t) => `${t.id}:${t.updatedAt || ''}:${t.name}:${t.color}:${t.deletedAt || ''}`)
+    .sort()
+    .join('|');
+
 const readStorage = (key) => {
   try {
     const raw = window.localStorage.getItem(key);
@@ -222,6 +258,66 @@ const writeStorage = (data) => {
     /* storage full or blocked — ignore */
   }
 };
+
+/* 3-slot rolling backup of the shelf, taken before every cloud merge and import. */
+const readSnapshots = () => {
+  const list = readStorage(SNAPSHOT_KEY);
+  return Array.isArray(list) ? list.filter((x) => x && Array.isArray(x.stories) && Array.isArray(x.tags)) : [];
+};
+
+const pushSnapshot = (stories, tags, reason) => {
+  const list = readSnapshots();
+  if (!stories.some(isLive)) return list; // an empty shelf is not worth a slot
+  const sig = shelfSignature(stories, tags);
+  if (list[0] && list[0].sig === sig) return list;
+  const next = [{ at: nowIso(), reason, sig, stories, tags }, ...list].slice(0, MAX_SNAPSHOTS);
+  for (let n = next.length; n > 0; n--) {
+    try {
+      window.localStorage.setItem(SNAPSHOT_KEY, JSON.stringify(next.slice(0, n)));
+      return next.slice(0, n);
+    } catch {
+      /* quota exceeded — keep fewer slots */
+    }
+  }
+  return list;
+};
+
+/* Strict validation for imported backup files. */
+function parseBackup(text) {
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error('This is not valid JSON.');
+  }
+  const rawStories = Array.isArray(parsed) ? parsed : parsed && typeof parsed === 'object' ? parsed.stories : null;
+  if (!Array.isArray(rawStories)) throw new Error('No "stories" list found in this JSON.');
+  if (rawStories.length > 10000) throw new Error('Too many stories in this file (max 10,000).');
+
+  const isText = (v) => v == null || typeof v === 'string' || typeof v === 'number';
+  rawStories.forEach((s, i) => {
+    const at = `Story #${i + 1}`;
+    if (!s || typeof s !== 'object' || Array.isArray(s)) throw new Error(`${at} is not an object.`);
+    if (typeof s.title !== 'string' || !s.title.trim()) throw new Error(`${at} has no title.`);
+    ['id', 'coverUrl', 'sourceUrl', 'recapNote', 'category', 'status', 'addedAt', 'lastReadAt', 'updatedAt'].forEach((k) => {
+      if (!isText(s[k])) throw new Error(`${at}: "${k}" has the wrong type.`);
+    });
+    ['currentChap', 'latestChap'].forEach((k) => {
+      if (s[k] != null && s[k] !== '' && !Number.isFinite(Number(s[k]))) throw new Error(`${at}: "${k}" is not a number.`);
+    });
+    if (s.tags != null && (!Array.isArray(s.tags) || !s.tags.every(isText))) throw new Error(`${at}: "tags" must be a list.`);
+  });
+
+  const rawTags = !Array.isArray(parsed) && parsed.tags != null ? parsed.tags : [];
+  if (!Array.isArray(rawTags)) throw new Error('"tags" must be a list.');
+  rawTags.forEach((t, i) => {
+    if (!t || typeof t !== 'object' || typeof t.name !== 'string' || !t.name.trim() || !isText(t.id) || t.id === '') {
+      throw new Error(`Tag #${i + 1} is invalid.`);
+    }
+  });
+
+  return { stories: normalizeStories(rawStories).filter(isLive), tags: normalizeTags(rawTags).filter(isLive) };
+}
 
 function loadInitialState() {
   let saved = readStorage(STORAGE_KEY);
@@ -242,7 +338,7 @@ function loadInitialState() {
   if (saved && Array.isArray(saved.stories)) {
     const tags = normalizeTags(saved.tags);
     return {
-      stories: normalizeStories(saved.stories),
+      stories: pruneTombstones(normalizeStories(saved.stories)),
       tags: Array.isArray(saved.tags) ? tags : DEFAULT_TAGS,
       dark: typeof saved.dark === 'boolean' ? saved.dark : prefersDark,
       owner: saved.owner ? String(saved.owner) : null,
@@ -336,9 +432,32 @@ async function searchAniList(search) {
     year: (m.startDate && m.startDate.year) || '',
     chapters: toChapter(m.chapters, 0),
     genres: Array.isArray(m.genres) ? m.genres.map(String) : [],
-    coverUrl: (m.coverImage && m.coverImage.large) || '',
-    siteUrl: m.siteUrl || `https://anilist.co/manga/${m.id}`,
+    coverUrl: safeUrl(m.coverImage && m.coverImage.large),
+    siteUrl: safeUrl(m.siteUrl) || `https://anilist.co/manga/${m.id}`,
   }));
+}
+
+/* ------------------------------------------------------------------ */
+/* Latest chapter lookup (MangaDex, via /api/latest-chapter)           */
+/* ------------------------------------------------------------------ */
+
+// MangaDex blocks direct browser calls from other sites, so the query runs in the
+// Vercel function api/latest-chapter.js (title search → lastChapter → aggregate max).
+async function fetchLatestChapter(title) {
+  const q = String(title || '').trim();
+  if (!q) return null;
+  const res = await fetch(`/api/latest-chapter?title=${encodeURIComponent(q)}`, {
+    headers: { Accept: 'application/json' },
+  });
+  if (!res.ok) throw new Error('LOOKUP_FAILED');
+  let json = null;
+  try {
+    json = await res.json();
+  } catch {
+    throw new Error('LOOKUP_FAILED');
+  }
+  const n = parseFloat(json && json.latest);
+  return Number.isFinite(n) && n > 0 ? n : null;
 }
 
 /* ------------------------------------------------------------------ */
@@ -514,7 +633,7 @@ function Modal({ title, onClose, children, footer, wide = false }) {
 /* Story card                                                          */
 /* ------------------------------------------------------------------ */
 
-function StoryCard({ story, tagMap, onOpen, onPlusOne, onStart }) {
+function StoryCard({ story, tagMap, onOpen, onPlusOne, onStart, onRefresh, refreshing }) {
   const days = daysSince(story.lastReadAt || story.addedAt);
   const isPlan = story.status === 'Plan to Read';
   const fresh = isPlan ? 0 : newChapters(story);
@@ -588,6 +707,18 @@ function StoryCard({ story, tagMap, onOpen, onPlusOne, onStart }) {
               <span className="text-slate-500 dark:text-slate-400">Chap </span>
               <span className="font-semibold">{fmtChap(story.currentChap)}</span>
               <span className="text-slate-400"> / {story.latestChap ? fmtChap(story.latestChap) : '?'}</span>
+              {story.category !== 'Novel' && (
+                <button
+                  type="button"
+                  onClick={stop(() => onRefresh(story))}
+                  disabled={refreshing}
+                  title="Check for the latest chapter"
+                  aria-label={`Check latest chapter for ${story.title}`}
+                  className="ml-1 inline-flex h-6 w-6 items-center justify-center rounded-md align-middle text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-60 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                >
+                  <RefreshCw size={12} className={refreshing ? 'animate-spin' : ''} />
+                </button>
+              )}
             </div>
             {isPlan ? (
               <button
@@ -684,7 +815,7 @@ function StoryModal({ story, defaultStatus, tags, onClose, onSave, onDelete }) {
     }
   };
 
-  const applyResult = (r) => {
+  const applyResult = async (r) => {
     const genres = new Set(r.genres.map((g) => g.toLowerCase()));
     const matchedTags = tags.filter((t) => genres.has(t.name.toLowerCase())).map((t) => t.id);
     setForm((f) => ({
@@ -697,13 +828,34 @@ function StoryModal({ story, defaultStatus, tags, onClose, onSave, onDelete }) {
       tags: [...new Set([...f.tags, ...matchedTags])],
     }));
     setResults([]);
-    setLookup({
-      loading: false,
-      message: `Filled from AniList: ${r.title}.${
-        r.chapters ? '' : ' It has no chapter count for ongoing series — enter the latest chapter yourself.'
-      }`,
-    });
     setTitleError('');
+
+    if (r.chapters) {
+      setLookup({ loading: false, message: `Filled from AniList: ${r.title}.` });
+      return;
+    }
+
+    // Ongoing series: AniList has no chapter count, so ask MangaDex for the latest chapter.
+    setLookup({ loading: true, message: `Filled from AniList: ${r.title}. Looking up the latest chapter…` });
+    let latest = null;
+    for (const name of [r.title, r.altTitle].filter(Boolean)) {
+      try {
+        latest = await fetchLatestChapter(name);
+      } catch {
+        latest = null;
+      }
+      if (latest || !mounted.current) break;
+    }
+    if (!mounted.current) return;
+    if (latest) {
+      setForm((f) => ({ ...f, latestChap: String(latest) }));
+      setLookup({ loading: false, message: `Filled from AniList: ${r.title}. Latest chapter ${fmtChap(latest)} (MangaDex).` });
+    } else {
+      setLookup({
+        loading: false,
+        message: `Filled from AniList: ${r.title}. Couldn’t find the latest chapter — enter it yourself.`,
+      });
+    }
   };
 
   const submit = (e) => {
@@ -824,7 +976,7 @@ function StoryModal({ story, defaultStatus, tags, onClose, onSave, onDelete }) {
 
       <form id="story-form" onSubmit={submit} className="space-y-4">
         <div className="flex gap-4">
-          <Cover url={form.coverUrl} title={form.title} className="w-20 h-28" />
+          <Cover url={safeUrl(form.coverUrl)} title={form.title} className="w-20 h-28" />
           <div className="flex-1 min-w-0 space-y-3">
             <div>
               <label className={labelCls} htmlFor="f-title">
@@ -853,6 +1005,11 @@ function StoryModal({ story, defaultStatus, tags, onClose, onSave, onDelete }) {
                 placeholder="https://…"
                 onChange={(e) => patch({ coverUrl: e.target.value })}
               />
+              {form.coverUrl.trim() && !safeUrl(form.coverUrl) && (
+                <p className="mt-1 text-xs text-amber-600 dark:text-amber-400">
+                  Only http(s) image links are kept — this one will be dropped.
+                </p>
+              )}
             </div>
           </div>
         </div>
@@ -949,6 +1106,11 @@ function StoryModal({ story, defaultStatus, tags, onClose, onSave, onDelete }) {
               </a>
             )}
           </div>
+          {form.sourceUrl.trim() && !safeUrl(form.sourceUrl) && (
+            <p className="mt-1 text-xs text-amber-600 dark:text-amber-400">
+              Only http(s) links are kept — this one will be dropped.
+            </p>
+          )}
         </div>
 
         <div>
@@ -1174,11 +1336,12 @@ function TagManager({ tags, usage, onClose, onAdd, onUpdate, onDelete }) {
 /* Backup (export / import JSON)                                       */
 /* ------------------------------------------------------------------ */
 
-function BackupModal({ stories, tags, onClose, onImport }) {
+function BackupModal({ stories, tags, snapshots, onClose, onImport, onRestore }) {
   const [importText, setImportText] = useState('');
   const [mode, setMode] = useState('merge');
   const [message, setMessage] = useState('');
   const [copied, setCopied] = useState(false);
+  const [confirmAt, setConfirmAt] = useState(null);
   const fileRef = useRef(null);
 
   const exportJson = useMemo(
@@ -1208,11 +1371,8 @@ function BackupModal({ stories, tags, onClose, onImport }) {
 
   const runImport = () => {
     try {
-      const parsed = JSON.parse(importText);
-      const list = Array.isArray(parsed) ? parsed : parsed && parsed.stories;
-      if (!Array.isArray(list)) throw new Error('No "stories" list found in this JSON.');
-      const importedTags = parsed && Array.isArray(parsed.tags) ? parsed.tags : [];
-      const count = onImport(list, importedTags, mode);
+      const data = parseBackup(importText); // throws on any malformed field
+      const count = onImport(data, mode);
       setMessage(
         `Imported ${count} ${count === 1 ? 'story' : 'stories'} (${mode === 'merge' ? 'merged' : 'replaced'}).`,
       );
@@ -1274,6 +1434,53 @@ function BackupModal({ stories, tags, onClose, onImport }) {
             <Upload size={15} /> Import
           </button>
         </div>
+      </section>
+
+      <section className="mt-6">
+        <h3 className="text-sm font-semibold mb-1">Snapshots</h3>
+        <p className="text-xs text-slate-500 dark:text-slate-400 mb-2">
+          The last {MAX_SNAPSHOTS} versions of your shelf, saved automatically before each cloud merge or import.
+        </p>
+        {snapshots.length === 0 ? (
+          <p className="text-xs text-slate-400">No snapshots yet.</p>
+        ) : (
+          <ul className="divide-y divide-slate-100 dark:divide-slate-800 rounded-xl border border-slate-200 dark:border-slate-800">
+            {snapshots.map((snap) => {
+              const count = snap.stories.filter(isLive).length;
+              return (
+                <li key={snap.at} className="flex items-center gap-2 px-3 py-2.5">
+                  <div className="min-w-0 flex-1">
+                    <p className="text-sm font-medium truncate">{new Date(snap.at).toLocaleString()}</p>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                      {count} {count === 1 ? 'story' : 'stories'} · before {snap.reason}
+                    </p>
+                  </div>
+                  {confirmAt === snap.at ? (
+                    <button
+                      type="button"
+                      className={`${btnBase} h-8 px-2.5 text-xs bg-red-600 text-white hover:bg-red-500`}
+                      onClick={() => {
+                        const n = onRestore(snap);
+                        setConfirmAt(null);
+                        setMessage(`Restored ${n} ${n === 1 ? 'story' : 'stories'} from the snapshot.`);
+                      }}
+                    >
+                      Confirm restore
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className={`${btnSecondary} h-8 px-2.5 text-xs`}
+                      onClick={() => setConfirmAt(snap.at)}
+                    >
+                      <RotateCcw size={13} /> Restore
+                    </button>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        )}
       </section>
 
       {message && (
@@ -1710,9 +1917,12 @@ function Napchote() {
 
   const [user, setUser] = useState(null);
   const [cloud, setCloud] = useState({ status: 'off', message: '', at: null });
+  const [snapshots, setSnapshots] = useState(readSnapshots);
+  const [refreshingId, setRefreshingId] = useState(null);
   const userId = user ? user.id : null;
 
   const cloudLoaded = useRef(false);
+  const syncState = useRef({ running: false, pending: false });
   const latest = useRef({ stories, tags, owner });
   latest.current = { stories, tags, owner };
 
@@ -1758,22 +1968,66 @@ function Napchote() {
     };
   }, []);
 
-  const saveCloud = useCallback(async (uidArg, storiesArg, tagsArg) => {
+  /*
+   * Two-way sync with public.user_shelves: read the cloud row, merge per story / per tag
+   * (newest updatedAt wins, soft-deletes included), apply the result locally and write it
+   * back only if the cloud copy differs. Other devices' changes are never overwritten.
+   */
+  const syncCloud = useCallback(async (uidArg, { initial = false } = {}) => {
     if (!supabase || !uidArg) return false;
+    if (initial) {
+      cloudLoaded.current = false;
+      setCloud({ status: 'loading', message: '', at: null });
+    } else {
+      setCloud((c) => (c.status === 'saving' ? c : { ...c, status: 'saving' }));
+    }
     try {
-      const { error } = await supabase
+      const { data, error } = await supabase
         .from(CLOUD_TABLE)
-        .upsert(
-          { user_id: uidArg, stories: storiesArg, tags: tagsArg, updated_at: nowIso() },
-          { onConflict: 'user_id' },
-        );
+        .select('stories, tags, updated_at')
+        .eq('user_id', uidArg)
+        .maybeSingle();
       if (error) throw error;
+
+      const local = latest.current;
+      const remoteStories = data ? normalizeStories(data.stories) : [];
+      const remoteTags = data ? normalizeTags(data.tags) : [];
+
+      // Guard: an empty browser (fresh device, just signed in) must never wipe the cloud shelf.
+      const nextStories =
+        local.stories.length === 0 ? pruneTombstones(remoteStories) : mergeStories(remoteStories, local.stories);
+      const nextTags = mergeTags(remoteTags, local.tags);
+
+      const localSig = shelfSignature(local.stories, local.tags);
+      const nextSig = shelfSignature(nextStories, nextTags);
+      const remoteSig = data ? shelfSignature(remoteStories, remoteTags) : null;
+
+      if (nextSig !== localSig) {
+        // The cloud brought changes: keep a snapshot of this browser's shelf first.
+        setSnapshots(pushSnapshot(local.stories, local.tags, initial ? 'signing in' : 'a cloud merge'));
+        // Merge again with whatever was edited while the request was in flight.
+        setStories((cur) => mergeStories(nextStories, cur));
+        setTags((cur) => mergeTags(nextTags, cur));
+      }
+
+      if (nextSig !== remoteSig) {
+        const { error: upsertError } = await supabase
+          .from(CLOUD_TABLE)
+          .upsert(
+            { user_id: uidArg, stories: nextStories, tags: nextTags, updated_at: nowIso() },
+            { onConflict: 'user_id' },
+          );
+        if (upsertError) throw upsertError;
+      }
+
+      cloudLoaded.current = true;
+      setOwner(uidArg);
       setCloud({ status: 'ready', message: '', at: nowIso() });
       return true;
     } catch (err) {
       setCloud({
         status: 'error',
-        message: `Couldn’t save to your account (${
+        message: `Couldn’t sync with your account (${
           (err && err.message) || 'network error'
         }). Changes are kept in this browser.`,
         at: null,
@@ -1782,58 +2036,31 @@ function Napchote() {
     }
   }, []);
 
-  const loadCloud = useCallback(
-    async (uidArg) => {
-      cloudLoaded.current = false;
-      setCloud({ status: 'loading', message: '', at: null });
-      try {
-        const { data, error } = await supabase
-          .from(CLOUD_TABLE)
-          .select('stories, tags, updated_at')
-          .eq('user_id', uidArg)
-          .maybeSingle();
-        if (error) throw error;
-
-        const local = latest.current;
-        const remoteStories = data ? normalizeStories(data.stories) : [];
-        const remoteTags = data ? normalizeTags(data.tags) : [];
-        const hasRemote = remoteStories.length > 0;
-
-        let nextStories;
-        let nextTags;
-        if (!hasRemote) {
-          // No cloud row yet (or it is empty): migrate what is in this browser.
-          nextStories = local.stories;
-          nextTags = remoteTags.length ? mergeById(remoteTags, local.tags, () => 0) : local.tags;
-        } else if (local.owner === uidArg) {
-          // This browser already belongs to this account — the cloud copy wins.
-          nextStories = remoteStories;
-          nextTags = remoteTags.length ? remoteTags : local.tags;
-        } else {
-          // Local data from a guest session — merge it in.
-          nextStories = mergeById(remoteStories, local.stories);
-          nextTags = mergeById(remoteTags, local.tags, () => 0);
+  // One sync at a time; changes made during a sync trigger exactly one follow-up run.
+  const requestSync = useCallback(
+    (uidArg, opts = {}) => {
+      const run = async (o) => {
+        if (syncState.current.running) {
+          syncState.current.pending = true;
+          return;
         }
-
-        cloudLoaded.current = true;
-        setStories(nextStories);
-        setTags(nextTags);
-        setOwner(uidArg);
-        await saveCloud(uidArg, nextStories, nextTags);
-        return true;
-      } catch (err) {
-        setCloud({
-          status: 'error',
-          message: `Couldn’t load your account (${(err && err.message) || 'network error'}).`,
-          at: null,
-        });
-        return false;
-      }
+        syncState.current.running = true;
+        try {
+          await syncCloud(uidArg, o);
+        } finally {
+          syncState.current.running = false;
+        }
+        if (syncState.current.pending) {
+          syncState.current.pending = false;
+          await run({});
+        }
+      };
+      return run(opts);
     },
-    [saveCloud],
+    [syncCloud],
   );
 
-  // Load from the cloud whenever the signed-in user changes.
+  // Load + merge from the cloud whenever the signed-in user changes.
   useEffect(() => {
     if (!supabase || !userId) {
       cloudLoaded.current = false;
@@ -1842,33 +2069,42 @@ function Napchote() {
     }
     let cancelled = false;
     const t = setTimeout(() => {
-      if (!cancelled) loadCloud(userId);
+      if (!cancelled) requestSync(userId, { initial: true });
     }, 0);
     return () => {
       cancelled = true;
       clearTimeout(t);
     };
-  }, [userId, loadCloud]);
+  }, [userId, requestSync]);
 
-  // Debounced auto-save to the cloud.
+  // Debounced auto-sync after local changes.
   useEffect(() => {
     if (!supabase || !userId || !cloudLoaded.current) return;
     setCloud((c) => (c.status === 'saving' ? c : { ...c, status: 'saving' }));
     const t = setTimeout(() => {
-      saveCloud(userId, stories, tags);
+      requestSync(userId);
     }, 800);
     return () => clearTimeout(t);
-  }, [stories, tags, userId, saveCloud]);
+  }, [stories, tags, userId, requestSync]);
+
+  // Pull other devices' changes when the tab becomes visible again.
+  useEffect(() => {
+    if (!supabase || !userId) return;
+    const onVisible = () => {
+      if (document.visibilityState === 'visible' && cloudLoaded.current) requestSync(userId);
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
+  }, [userId, requestSync]);
 
   const syncNow = useCallback(() => {
     if (!userId) return;
-    if (cloudLoaded.current) saveCloud(userId, latest.current.stories, latest.current.tags);
-    else loadCloud(userId);
-  }, [userId, saveCloud, loadCloud]);
+    requestSync(userId, { initial: !cloudLoaded.current });
+  }, [userId, requestSync]);
 
   const signOut = useCallback(async () => {
     if (!supabase) return;
-    if (userId && cloudLoaded.current) await saveCloud(userId, latest.current.stories, latest.current.tags);
+    if (userId && cloudLoaded.current) await requestSync(userId);
     cloudLoaded.current = false;
     const { error } = await supabase.auth.signOut();
     if (error) throw error;
@@ -1877,32 +2113,35 @@ function Napchote() {
     setTags(DEFAULT_TAGS);
     setOwner(null);
     showToast('Signed out. Your shelf is safe in your account.');
-  }, [userId, saveCloud, showToast]);
+  }, [userId, requestSync, showToast]);
+
+  const liveStories = useMemo(() => stories.filter(isLive), [stories]);
+  const liveTags = useMemo(() => tags.filter(isLive), [tags]);
 
   const tagMap = useMemo(() => Object.fromEntries(tags.map((t) => [t.id, t])), [tags]);
 
   const tagUsage = useMemo(() => {
     const u = {};
-    stories.forEach((s) => s.tags.forEach((t) => (u[t] = (u[t] || 0) + 1)));
+    liveStories.forEach((s) => s.tags.forEach((t) => (u[t] = (u[t] || 0) + 1)));
     return u;
-  }, [stories]);
+  }, [liveStories]);
 
   const statusCounts = useMemo(() => {
-    const c = { All: stories.length };
+    const c = { All: liveStories.length };
     STATUSES.forEach((s) => (c[s] = 0));
-    stories.forEach((s) => (c[s.status] = (c[s.status] || 0) + 1));
+    liveStories.forEach((s) => (c[s.status] = (c[s.status] || 0) + 1));
     return c;
-  }, [stories]);
+  }, [liveStories]);
 
   const visible = useMemo(
-    () => filterAndSort(stories, { searchQuery, selectedCategory, selectedStatus, selectedTags, sortBy }),
-    [stories, searchQuery, selectedCategory, selectedStatus, selectedTags, sortBy],
+    () => filterAndSort(liveStories, { searchQuery, selectedCategory, selectedStatus, selectedTags, sortBy }),
+    [liveStories, searchQuery, selectedCategory, selectedStatus, selectedTags, sortBy],
   );
 
   const activeFilterCount = (selectedCategory !== 'All' ? 1 : 0) + selectedTags.length;
   const hasAnyFilter =
     searchQuery.trim() !== '' || selectedCategory !== 'All' || selectedStatus !== 'All' || selectedTags.length > 0;
-  const withNewChapters = stories.filter((s) => s.status !== 'Plan to Read' && newChapters(s) > 0).length;
+  const withNewChapters = liveStories.filter((s) => s.status !== 'Plan to Read' && newChapters(s) > 0).length;
 
   const resetFilters = useCallback(() => {
     setSearchQuery('');
@@ -1979,50 +2218,109 @@ function Napchote() {
     [editing, showToast],
   );
 
+  // Soft delete: the tombstone syncs so the story disappears on every device.
   const deleteStory = useCallback(
     (id) => {
-      setStories((list) => list.filter((s) => s.id !== id));
+      const ts = nowIso();
+      setStories((list) => list.map((s) => (s.id === id ? { ...s, deletedAt: ts, updatedAt: ts } : s)));
       setEditing(null);
       showToast('Story deleted.');
     },
     [showToast],
   );
 
-  const addTag = useCallback((t) => setTags((list) => [...list, normalizeTag(t)]), []);
+  const refreshLatest = useCallback(
+    async (story) => {
+      setRefreshingId(story.id);
+      try {
+        const n = await fetchLatestChapter(story.title);
+        if (!n) {
+          showToast(`Couldn’t find chapters for “${story.title}”.`);
+          return;
+        }
+        const ts = nowIso();
+        setStories((list) =>
+          list.map((s) =>
+            s.id === story.id ? { ...s, latestChap: Math.max(n, s.currentChap), updatedAt: ts } : s,
+          ),
+        );
+        showToast(`“${story.title}”: latest chapter ${fmtChap(n)}.`);
+      } catch {
+        showToast('Chapter lookup is unavailable right now. Try again later.');
+      } finally {
+        setRefreshingId(null);
+      }
+    },
+    [showToast],
+  );
+
+  const addTag = useCallback((t) => setTags((list) => [...list, normalizeTag({ ...t, updatedAt: nowIso() })]), []);
   const updateTag = useCallback(
-    (id, p) => setTags((list) => list.map((t) => (t.id === id ? normalizeTag({ ...t, ...p }) : t))),
+    (id, p) =>
+      setTags((list) => list.map((t) => (t.id === id ? normalizeTag({ ...t, ...p, updatedAt: nowIso() }) : t))),
     [],
   );
   const deleteTag = useCallback((id) => {
     const ts = nowIso();
-    setTags((list) => list.filter((t) => t.id !== id));
+    setTags((list) => list.map((t) => (t.id === id ? { ...t, deletedAt: ts, updatedAt: ts } : t)));
     setStories((list) =>
-      list.map((s) => (s.tags.includes(id) ? { ...s, tags: s.tags.filter((t) => t !== id), updatedAt: ts } : s)),
+      list.map((s) =>
+        isLive(s) && s.tags.includes(id) ? { ...s, tags: s.tags.filter((t) => t !== id), updatedAt: ts } : s,
+      ),
     );
     setSelectedTags((list) => list.filter((t) => t !== id));
   }, []);
 
+  // Replace the live shelf with `incoming` (used by import-replace and snapshot restore).
+  // Restored records get a fresh updatedAt so they win the next cloud merge.
+  const replaceShelf = useCallback((incoming, incomingTags) => {
+    const ts = nowIso();
+    const ids = new Set(incoming.map((s) => s.id));
+    setStories((list) => [
+      ...incoming.map((s) => ({ ...s, deletedAt: null, updatedAt: ts })),
+      ...list.filter((s) => !ids.has(s.id)).map((s) => (isLive(s) ? { ...s, deletedAt: ts, updatedAt: ts } : s)),
+    ]);
+    if (incomingTags.length) {
+      const tagIds = new Set(incomingTags.map((t) => t.id));
+      setTags((list) => [
+        ...incomingTags.map((t) => ({ ...t, deletedAt: null, updatedAt: ts })),
+        ...list.filter((t) => !tagIds.has(t.id)).map((t) => (isLive(t) ? { ...t, deletedAt: ts, updatedAt: ts } : t)),
+      ]);
+    }
+  }, []);
+
   const importData = useCallback(
-    (rawStories, rawTags, mode) => {
-      const incoming = normalizeStories(rawStories);
-      const incomingTags = normalizeTags(rawTags);
+    ({ stories: incoming, tags: incomingTags }, mode) => {
+      setSnapshots(pushSnapshot(latest.current.stories, latest.current.tags, 'an import'));
       if (mode === 'replace') {
-        setStories(incoming);
-        if (incomingTags.length) setTags(incomingTags);
+        replaceShelf(incoming, incomingTags);
       } else {
+        const ts = nowIso();
         setStories((list) => {
           const ids = new Set(list.map((s) => s.id));
-          return [...list, ...incoming.map((s) => (ids.has(s.id) ? { ...s, id: uid() } : s))];
+          return [...list, ...incoming.map((s) => ({ ...s, id: ids.has(s.id) ? uid() : s.id, updatedAt: ts }))];
         });
         setTags((list) => {
-          const ids = new Set(list.map((t) => t.id));
-          return [...list, ...incomingTags.filter((t) => !ids.has(t.id))];
+          const ids = new Set(list.filter(isLive).map((t) => t.id));
+          return mergeTags(list, incomingTags.filter((t) => !ids.has(t.id)).map((t) => ({ ...t, updatedAt: ts })));
         });
       }
       resetFilters();
       return incoming.length;
     },
-    [resetFilters],
+    [replaceShelf, resetFilters],
+  );
+
+  const restoreSnapshot = useCallback(
+    (snap) => {
+      const restored = normalizeStories(snap.stories).filter(isLive);
+      const restoredTags = normalizeTags(snap.tags).filter(isLive);
+      setSnapshots(pushSnapshot(latest.current.stories, latest.current.tags, 'a restore'));
+      replaceShelf(restored, restoredTags);
+      resetFilters();
+      return restored.length;
+    },
+    [replaceShelf, resetFilters],
   );
 
   const openAdd = () =>
@@ -2178,8 +2476,8 @@ function Napchote() {
 
                 <div className="flex items-center gap-2 overflow-x-auto pb-0.5 [scrollbar-width:none]">
                   <span className="text-xs text-slate-400 shrink-0 w-16">Tags</span>
-                  {tags.length === 0 && <span className="text-xs text-slate-400">None yet</span>}
-                  {tags.map((t) => {
+                  {liveTags.length === 0 && <span className="text-xs text-slate-400">None yet</span>}
+                  {liveTags.map((t) => {
                     const on = selectedTags.includes(t.id);
                     return (
                       <button
@@ -2229,7 +2527,7 @@ function Napchote() {
           <div className="mb-3 flex items-center justify-between gap-2">
             <p className="text-sm text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-2">
               <span>
-                {visible.length} of {stories.length} {stories.length === 1 ? 'story' : 'stories'}
+                {visible.length} of {liveStories.length} {liveStories.length === 1 ? 'story' : 'stories'}
               </span>
               {withNewChapters > 0 && (
                 <span className="text-rose-600 dark:text-rose-400">· {withNewChapters} with new chapters</span>
@@ -2256,10 +2554,12 @@ function Napchote() {
                   onOpen={(story) => setEditing({ story })}
                   onPlusOne={plusOne}
                   onStart={startReading}
+                  onRefresh={refreshLatest}
+                  refreshing={refreshingId === s.id}
                 />
               ))}
             </div>
-          ) : stories.length === 0 ? (
+          ) : liveStories.length === 0 ? (
             <div className="flex flex-col items-center text-center rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 py-16 px-6">
               <div className="h-12 w-12 rounded-full bg-indigo-50 dark:bg-indigo-500/10 flex items-center justify-center mb-3">
                 <BookOpen size={22} className="text-indigo-500" />
@@ -2327,7 +2627,7 @@ function Napchote() {
             key={editing.story ? editing.story.id : 'new'}
             story={editing.story}
             defaultStatus={editing.defaultStatus}
-            tags={tags}
+            tags={liveTags}
             onClose={closeEditor}
             onSave={saveStory}
             onDelete={deleteStory}
@@ -2335,7 +2635,7 @@ function Napchote() {
         )}
         {showTags && (
           <TagManager
-            tags={tags}
+            tags={liveTags}
             usage={tagUsage}
             onClose={closeTags}
             onAdd={addTag}
@@ -2343,7 +2643,16 @@ function Napchote() {
             onDelete={deleteTag}
           />
         )}
-        {showBackup && <BackupModal stories={stories} tags={tags} onClose={closeBackup} onImport={importData} />}
+        {showBackup && (
+          <BackupModal
+            stories={liveStories}
+            tags={liveTags}
+            snapshots={snapshots}
+            onClose={closeBackup}
+            onImport={importData}
+            onRestore={restoreSnapshot}
+          />
+        )}
         {accountModal && (
           <AccountModal
             key={accountModal.view}
