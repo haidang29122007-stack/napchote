@@ -35,21 +35,34 @@ import {
 /* Supabase (optional — the app works fully offline without it)        */
 /* ------------------------------------------------------------------ */
 
-const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL || '';
-const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY || '';
+// Vite inlines these at BUILD time — after changing them in Vercel, redeploy.
+const cleanEnv = (v) => String(v || '').trim().replace(/^['"]|['"]$/g, '');
+const SUPABASE_URL = cleanEnv(import.meta.env.VITE_SUPABASE_URL);
+const SUPABASE_ANON_KEY = cleanEnv(import.meta.env.VITE_SUPABASE_ANON_KEY);
 
 let supabase = null;
 try {
-  supabase = SUPABASE_URL && SUPABASE_ANON_KEY ? createClient(SUPABASE_URL, SUPABASE_ANON_KEY) : null;
-} catch {
+  supabase =
+    SUPABASE_URL && SUPABASE_ANON_KEY
+      ? createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+          auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true },
+        })
+      : null;
+} catch (err) {
+  console.error('[Napchote] Supabase client failed to initialise:', err);
   supabase = null;
+}
+if (!supabase) {
+  console.warn(
+    '[Napchote] VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY were empty when this build was made — accounts are disabled. Set them in Vercel and redeploy.',
+  );
 }
 
 /* ------------------------------------------------------------------ */
 /* Constants                                                           */
 /* ------------------------------------------------------------------ */
 
-const CLOUD_TABLE = 'libraries';
+const CLOUD_TABLE = 'user_shelves';
 const STORAGE_KEY = 'napchote.v2';
 const LEGACY_STORAGE_KEY = 'reading-tracker.v1';
 const CATEGORIES = ['Comic', 'Novel', 'Other'];
@@ -1415,7 +1428,7 @@ function AccountModal({ user, initialView, cloud, onClose, onSyncNow, onSignOut 
             device.
           </p>
           <p className="mt-3 text-xs text-slate-400">
-            Site owner: add your free Supabase keys (see README) to enable sign up and cloud sync.
+            Site owner: this build was made without VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY. Add them in Vercel (Production) and redeploy.
           </p>
         </div>
       </Modal>
@@ -1751,7 +1764,7 @@ function Napchote() {
       const { error } = await supabase
         .from(CLOUD_TABLE)
         .upsert(
-          { user_id: uidArg, data: { version: 2, stories: storiesArg, tags: tagsArg }, updated_at: nowIso() },
+          { user_id: uidArg, stories: storiesArg, tags: tagsArg, updated_at: nowIso() },
           { onConflict: 'user_id' },
         );
       if (error) throw error;
@@ -1774,20 +1787,24 @@ function Napchote() {
       cloudLoaded.current = false;
       setCloud({ status: 'loading', message: '', at: null });
       try {
-        const { data, error } = await supabase.from(CLOUD_TABLE).select('data').eq('user_id', uidArg).maybeSingle();
+        const { data, error } = await supabase
+          .from(CLOUD_TABLE)
+          .select('stories, tags, updated_at')
+          .eq('user_id', uidArg)
+          .maybeSingle();
         if (error) throw error;
 
         const local = latest.current;
-        const hasRemote = !!(data && data.data && Array.isArray(data.data.stories));
-        const remoteStories = hasRemote ? normalizeStories(data.data.stories) : [];
-        const remoteTags = hasRemote ? normalizeTags(data.data.tags) : [];
+        const remoteStories = data ? normalizeStories(data.stories) : [];
+        const remoteTags = data ? normalizeTags(data.tags) : [];
+        const hasRemote = remoteStories.length > 0;
 
         let nextStories;
         let nextTags;
         if (!hasRemote) {
-          // First sign-in: upload what is in this browser.
+          // No cloud row yet (or it is empty): migrate what is in this browser.
           nextStories = local.stories;
-          nextTags = local.tags;
+          nextTags = remoteTags.length ? mergeById(remoteTags, local.tags, () => 0) : local.tags;
         } else if (local.owner === uidArg) {
           // This browser already belongs to this account — the cloud copy wins.
           nextStories = remoteStories;
@@ -1839,7 +1856,7 @@ function Napchote() {
     setCloud((c) => (c.status === 'saving' ? c : { ...c, status: 'saving' }));
     const t = setTimeout(() => {
       saveCloud(userId, stories, tags);
-    }, 900);
+    }, 800);
     return () => clearTimeout(t);
   }, [stories, tags, userId, saveCloud]);
 
