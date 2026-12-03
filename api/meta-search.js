@@ -31,7 +31,7 @@ async function mangaUpdates(q, signal) {
     { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ search: q, perpage: 8 }) },
     signal,
   );
-  return (json.results || []).map((r) => {
+  return (json.results || []).slice(0, 8).map((r) => {
     const s = r.record || {};
     const kind = MU_KIND[String(s.type || '').toLowerCase()] || 'Comic';
     return {
@@ -74,7 +74,7 @@ async function jikan(q, signal) {
 
 async function googleBooks(q, signal) {
   const json = await getJson(
-    `https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(q)}&maxResults=5&printType=books`,
+    `https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(q)}&maxResults=5&printType=books${process.env.GOOGLE_BOOKS_API_KEY ? `&key=${process.env.GOOGLE_BOOKS_API_KEY}` : ''}`,
     {},
     signal,
   );
