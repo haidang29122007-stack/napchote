@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createClient } from '@supabase/supabase-js';
+import { SEARCH_FILTERS, SOURCE_LABELS, multiSearch } from './search.js';
 import {
   AlertTriangle,
   Bell,
@@ -380,71 +381,8 @@ function filterAndSort(stories, { searchQuery, selectedCategory, selectedStatus,
 }
 
 /* ------------------------------------------------------------------ */
-/* AniList quick fill                                                  */
+/* Metadata search: see ./search.js (AniList, MangaUpdates, Kitsu…)    */
 /* ------------------------------------------------------------------ */
-
-const ANILIST_QUERY = `
-query ($search: String) {
-  Page(perPage: 8) {
-    media(search: $search, type: MANGA, sort: SEARCH_MATCH, isAdult: false) {
-      id
-      format
-      status
-      chapters
-      siteUrl
-      genres
-      startDate { year }
-      title { english romaji }
-      coverImage { large }
-    }
-  }
-}`;
-
-const ANILIST_FORMATS = { MANGA: 'Manga', NOVEL: 'Light novel', ONE_SHOT: 'One-shot' };
-const ANILIST_STATUSES = {
-  FINISHED: 'Finished',
-  RELEASING: 'Ongoing',
-  NOT_YET_RELEASED: 'Upcoming',
-  CANCELLED: 'Cancelled',
-  HIATUS: 'Hiatus',
-};
-
-async function searchAniList(search) {
-  const res = await fetch('https://graphql.anilist.co', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-    body: JSON.stringify({ query: ANILIST_QUERY, variables: { search } }),
-  });
-  if (res.status === 429) throw new Error('RATE_LIMIT');
-
-  let json = null;
-  try {
-    json = await res.json();
-  } catch {
-    json = null;
-  }
-  if (!res.ok || !json || (Array.isArray(json.errors) && json.errors.length)) {
-    throw new Error('BAD_RESPONSE');
-  }
-
-  const media = json.data && json.data.Page && Array.isArray(json.data.Page.media) ? json.data.Page.media : [];
-  return media.map((m) => ({
-    id: String(m.id),
-    title: String((m.title && (m.title.english || m.title.romaji)) || 'Untitled'),
-    altTitle:
-      m.title && m.title.english && m.title.romaji && m.title.english !== m.title.romaji
-        ? String(m.title.romaji)
-        : '',
-    category: m.format === 'NOVEL' ? 'Novel' : 'Comic',
-    formatLabel: ANILIST_FORMATS[m.format] || 'Comic',
-    statusLabel: ANILIST_STATUSES[m.status] || '',
-    year: (m.startDate && m.startDate.year) || '',
-    chapters: toChapter(m.chapters, 0),
-    genres: Array.isArray(m.genres) ? m.genres.map(String) : [],
-    coverUrl: safeUrl(m.coverImage && m.coverImage.large),
-    siteUrl: safeUrl(m.siteUrl) || `https://anilist.co/manga/${m.id}`,
-  }));
-}
 
 /* ------------------------------------------------------------------ */
 /* Latest chapter lookup (MangaDex, via /api/latest-chapter)           */
@@ -802,10 +740,13 @@ function StoryModal({ story, defaultStatus, tags, onClose, onSave, onDelete }) {
   const [titleError, setTitleError] = useState('');
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [query, setQuery] = useState('');
+  const [searchFilter, setSearchFilter] = useState('all');
+  const [searchNonce, setSearchNonce] = useState(0);
   const [results, setResults] = useState([]);
-  const [lookup, setLookup] = useState({ loading: false, message: '' });
+  const [lookup, setLookup] = useState({ loading: false, message: '', failed: [] });
   const [quickOpen, setQuickOpen] = useState(isNew);
   const mounted = useRef(true);
+  const searchNow = useRef(false);
 
   useEffect(
     () => () => {
@@ -818,33 +759,43 @@ function StoryModal({ story, defaultStatus, tags, onClose, onSave, onDelete }) {
   const toggleTag = (id) =>
     setForm((f) => ({ ...f, tags: f.tags.includes(id) ? f.tags.filter((t) => t !== id) : [...f.tags, id] }));
 
-  const runSearch = async () => {
+  // Debounced (450 ms) multi-source search; a newer query aborts the older one.
+  useEffect(() => {
     const q = query.trim();
-    if (!q || lookup.loading) return;
-    setLookup({ loading: true, message: '' });
-    setResults([]);
-    try {
-      const found = await searchAniList(q);
-      if (!mounted.current) return;
-      setResults(found);
-      setLookup({ loading: false, message: found.length ? '' : 'No matches on AniList. Fill in the fields manually.' });
-    } catch (err) {
-      if (!mounted.current) return;
-      const message =
-        err && err.message === 'RATE_LIMIT'
-          ? 'Too many searches in a short time. Wait a minute and try again — or fill in the fields manually.'
-          : 'Could not reach AniList right now. You can still fill in everything manually below.';
-      setLookup({ loading: false, message });
+    if (!quickOpen || q.length < 2) {
+      setResults([]);
+      setLookup({ loading: false, message: '', failed: [] });
+      return undefined;
     }
-  };
+    const ctrl = new AbortController();
+    const delay = searchNow.current ? 0 : 450;
+    searchNow.current = false;
+    const timer = setTimeout(() => {
+      setLookup((l) => ({ ...l, loading: true, message: '' }));
+      multiSearch(q, searchFilter, ctrl.signal, ({ items, done, failed }) => {
+        if (!mounted.current || ctrl.signal.aborted) return;
+        setResults(items);
+        setLookup({
+          loading: !done,
+          failed,
+          message: done && !items.length ? 'No matches found — add it as a custom entry below.' : '',
+        });
+      });
+    }, delay);
+    return () => {
+      clearTimeout(timer);
+      ctrl.abort();
+    };
+  }, [query, searchFilter, quickOpen, searchNonce]);
 
   const applyResult = async (r) => {
+    const from = (r.sources || [r.source]).map((s) => SOURCE_LABELS[s] || s).join(' + ');
     const genres = new Set(r.genres.map((g) => g.toLowerCase()));
     const matchedTags = tags.filter((t) => genres.has(t.name.toLowerCase())).map((t) => t.id);
     setForm((f) => ({
       ...f,
       title: r.title,
-      coverUrl: r.coverUrl,
+      coverUrl: r.coverUrl || f.coverUrl,
       category: r.category,
       sourceUrl: f.sourceUrl || r.siteUrl,
       latestChap: r.chapters ? String(r.chapters) : f.latestChap,
@@ -853,13 +804,17 @@ function StoryModal({ story, defaultStatus, tags, onClose, onSave, onDelete }) {
     setResults([]);
     setTitleError('');
 
-    if (r.chapters) {
-      setLookup({ loading: false, message: `Filled from AniList: ${r.title}.` });
+    if (r.chapters || r.category !== 'Comic') {
+      setLookup({
+        loading: false,
+        failed: [],
+        message: `Filled from ${from}: ${r.title}.${r.chapters ? '' : ' Enter the latest chapter yourself.'}`,
+      });
       return;
     }
 
-    // Ongoing series: AniList has no chapter count, so ask MangaDex for the latest chapter.
-    setLookup({ loading: true, message: `Filled from AniList: ${r.title}. Looking up the latest chapter…` });
+    // Ongoing comic with no chapter count anywhere: ask MangaDex for the latest chapter.
+    setLookup({ loading: true, failed: [], message: `Filled from ${from}: ${r.title}. Looking up the latest chapter…` });
     let latest = null;
     for (const name of [r.title, r.altTitle].filter(Boolean)) {
       try {
@@ -872,13 +827,28 @@ function StoryModal({ story, defaultStatus, tags, onClose, onSave, onDelete }) {
     if (!mounted.current) return;
     if (latest) {
       setForm((f) => ({ ...f, latestChap: String(latest) }));
-      setLookup({ loading: false, message: `Filled from AniList: ${r.title}. Latest chapter ${fmtChap(latest)} (MangaDex).` });
+      setLookup({ loading: false, failed: [], message: `Filled from ${from}: ${r.title}. Latest chapter ${fmtChap(latest)} (MangaDex).` });
     } else {
       setLookup({
         loading: false,
-        message: `Filled from AniList: ${r.title}. Couldn’t find the latest chapter — enter it yourself.`,
+        failed: [],
+        message: `Filled from ${from}: ${r.title}. Couldn’t find the latest chapter — enter it yourself.`,
       });
     }
+  };
+
+  // One-click entry for titles no database knows (e.g. Vietnamese web novels).
+  const createCustom = () => {
+    const title = query.trim();
+    if (!title) return;
+    setForm((f) => ({
+      ...f,
+      title,
+      category: searchFilter === 'novels' ? 'Novel' : searchFilter === 'comics' ? 'Comic' : f.category,
+    }));
+    setResults([]);
+    setTitleError('');
+    setLookup({ loading: false, failed: [], message: `Custom entry “${title}” — fill in the rest below.` });
   };
 
   const submit = (e) => {
@@ -928,7 +898,7 @@ function StoryModal({ story, defaultStatus, tags, onClose, onSave, onDelete }) {
         </>
       }
     >
-      {/* Quick fill from AniList */}
+      {/* Quick fill from online databases */}
       <div className="mb-5 rounded-xl border border-slate-200 dark:border-slate-800">
         <button
           type="button"
@@ -936,41 +906,51 @@ function StoryModal({ story, defaultStatus, tags, onClose, onSave, onDelete }) {
           className="w-full flex items-center justify-between px-3.5 h-11 text-sm font-medium"
         >
           <span className="flex items-center gap-2">
-            <Search size={15} className="text-slate-400" /> Quick fill from AniList{' '}
-            <span className="text-xs font-normal text-slate-400">(manga &amp; novels, optional)</span>
+            <Search size={15} className="text-slate-400" /> Quick fill{' '}
+            <span className="text-xs font-normal text-slate-400">(comics &amp; novels, optional)</span>
           </span>
           <ChevronDown size={16} className={`text-slate-400 transition-transform ${quickOpen ? 'rotate-180' : ''}`} />
         </button>
 
         {quickOpen && (
           <div className="px-3.5 pb-3.5">
-            <div className="flex gap-2">
+            <div className="mb-2 flex gap-1.5">
+              {SEARCH_FILTERS.map((f) => (
+                <button
+                  key={f.key}
+                  type="button"
+                  aria-pressed={searchFilter === f.key}
+                  onClick={() => setSearchFilter(f.key)}
+                  className={pill(searchFilter === f.key)}
+                >
+                  {f.label}
+                </button>
+              ))}
+            </div>
+            <div className="relative">
+              <Search size={15} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
               <input
-                className={inputFull}
+                className={`${inputFull} pl-9 pr-9`}
                 placeholder="Search a title, e.g. Solo Leveling"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') {
                     e.preventDefault();
-                    runSearch();
+                    searchNow.current = true;
+                    setSearchNonce((n) => n + 1);
                   }
                 }}
               />
-              <button
-                type="button"
-                className={`${btnSecondary} shrink-0`}
-                onClick={runSearch}
-                disabled={lookup.loading || !query.trim()}
-              >
-                {lookup.loading ? <Loader2 size={15} className="animate-spin" /> : <Search size={15} />} Search
-              </button>
+              {lookup.loading && (
+                <Loader2 size={15} className="absolute right-3 top-1/2 -translate-y-1/2 animate-spin text-slate-400" />
+              )}
             </div>
 
             {lookup.message && <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">{lookup.message}</p>}
 
-            {results.length > 0 && (
-              <ul className="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-64 overflow-y-auto">
+            {query.trim() && (
+              <ul className="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-72 overflow-y-auto">
                 {results.map((r) => (
                   <li key={r.id}>
                     <button
@@ -982,17 +962,34 @@ function StoryModal({ story, defaultStatus, tags, onClose, onSave, onDelete }) {
                       <span className="min-w-0">
                         <span className="block text-sm font-medium truncate">{r.title}</span>
                         <span className="block text-[11px] text-slate-500 truncate">
-                          {[r.formatLabel, r.year, r.statusLabel, r.chapters ? `${r.chapters} ch` : '']
+                          {[r.year, r.statusLabel, r.chapters ? `${fmtChap(r.chapters)} ch` : '']
                             .filter(Boolean)
                             .join(' · ')}
+                        </span>
+                        <span className="mt-0.5 block max-w-full truncate text-[10px] font-medium text-indigo-600 dark:text-indigo-400">
+                          {r.kind} · {r.sources.map((s) => SOURCE_LABELS[s] || s).join(' + ')}
                         </span>
                       </span>
                     </button>
                   </li>
                 ))}
+                <li className="sm:col-span-2">
+                  <button
+                    type="button"
+                    onClick={createCustom}
+                    className="w-full text-left flex items-center gap-2 rounded-lg p-2.5 border border-dashed border-slate-300 text-sm text-indigo-600 hover:border-indigo-400 hover:bg-indigo-50 dark:border-slate-700 dark:text-indigo-400 dark:hover:bg-indigo-500/10"
+                  >
+                    <Plus size={15} className="shrink-0" />
+                    <span className="truncate">Create custom entry for “{query.trim()}”</span>
+                  </button>
+                </li>
               </ul>
             )}
-            <p className="mt-2 text-[11px] text-slate-400">Data from AniList.co</p>
+            <p className="mt-2 text-[11px] text-slate-400">
+              Sources: AniList · MangaUpdates · Kitsu · Jikan (MyAnimeList) · Google Books
+              {lookup.failed.length > 0 &&
+                ` — unavailable right now: ${lookup.failed.map((s) => SOURCE_LABELS[s] || s).join(', ')}`}
+            </p>
           </div>
         )}
       </div>
